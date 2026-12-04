@@ -68,6 +68,9 @@ final class OraclePhase {
                 postProcessor.createPhaseContext();
         boolean generateStandardAssertions = shouldGenerateStandardAssertions(
                 postProcessor.canStartUnifiedPostProcessing(postProcessingContext));
+        if (Properties.ORACLE_MODE == Properties.OracleMode.INTENDED) {
+            removeExistingAssertions(testSuite);
+        }
         if (generateStandardAssertions) {
             // Assertion generation and validation can reinstrument the SUT and
             // change the class loader stored in statements. Keep assertion-free
@@ -168,10 +171,24 @@ final class OraclePhase {
     }
 
     static boolean shouldGenerateStandardAssertions(boolean llmServiceReady) {
+        if (Properties.ORACLE_MODE == Properties.OracleMode.INTENDED) {
+            return false;
+        }
         return Properties.ASSERTIONS
                 && (isMutationLlmReplay()
                 || !llmServiceReady
                 || !(LlmPostProcessor.isAnyFeatureEnabled() && Properties.LLM_POSTPROCESSING_ASSERTIONS));
+    }
+
+    private static void removeExistingAssertions(TestSuiteChromosome testSuite) {
+        if (testSuite == null) {
+            return;
+        }
+        for (TestChromosome chromosome : testSuite.getTestChromosomes()) {
+            if (chromosome != null && chromosome.getTestCase() != null) {
+                chromosome.getTestCase().removeAssertions();
+            }
+        }
     }
 
     private static void addStandardAssertionsForTestsWithoutOracle(TestSuiteChromosome suite,

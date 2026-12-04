@@ -57,17 +57,20 @@ final class LlmTestPostProcessor {
     private final LlmService llmService;
     private final LlmPostProcessor.AssertionCandidateRunner assertionCandidateRunner;
     private final LlmPostProcessor.AssertionFallbackRunner assertionFallbackRunner;
+    private final LlmPostProcessor.StabilityExecutionRunner stabilityExecutionRunner;
     private final PostProcessingAssertionValidator assertionValidator;
     private final LlmPostProcessingPhaseContext phaseContext;
 
     LlmTestPostProcessor(LlmService llmService,
                          LlmPostProcessor.AssertionCandidateRunner assertionCandidateRunner,
                          LlmPostProcessor.AssertionFallbackRunner assertionFallbackRunner,
+                         LlmPostProcessor.StabilityExecutionRunner stabilityExecutionRunner,
                          PostProcessingAssertionValidator assertionValidator,
                          LlmPostProcessingPhaseContext phaseContext) {
         this.llmService = llmService;
         this.assertionCandidateRunner = assertionCandidateRunner;
         this.assertionFallbackRunner = assertionFallbackRunner;
+        this.stabilityExecutionRunner = stabilityExecutionRunner;
         this.assertionValidator = assertionValidator;
         this.phaseContext = phaseContext;
     }
@@ -86,18 +89,30 @@ final class LlmTestPostProcessor {
         try {
             boolean repairSkippedForBudget = false;
             boolean collectAssertionContext = options.features().assertions() && assertionEligible;
+            boolean collectRuntimeCandidates = collectAssertionContext
+                    && options.evidencePolicy().includeRuntimeEvidence();
             org.evosuite.assertion.CompleteAssertionGenerator.CandidateCollection candidateCollection =
-                    collectAssertionContext ? assertionCandidateRunner.collectCandidates(test) : null;
+                    collectRuntimeCandidates ? assertionCandidateRunner.collectCandidates(test) : null;
             detachCandidateAssertions(candidateCollection);
-            TestCase validationTest = candidateCollection == null ? test : candidateCollection.getTest();
-            ExecutionResult contextExecutionResult = candidateCollection == null
-                    ? chromosome.getLastExecutionResult()
-                    : candidateCollection.getExecutionResult();
+            TestCase validationTest;
+            ExecutionResult contextExecutionResult;
+            if (candidateCollection != null) {
+                validationTest = candidateCollection.getTest();
+                contextExecutionResult = candidateCollection.getExecutionResult();
+            } else if (collectAssertionContext
+                    && options.oracleMode() == Properties.OracleMode.INTENDED) {
+                validationTest = test.clone();
+                validationTest.removeAssertions();
+                contextExecutionResult = executionResultWithFinalScope(chromosome, validationTest);
+            } else {
+                validationTest = test;
+                contextExecutionResult = chromosome.getLastExecutionResult();
+            }
             OracleContext oracleContext = OracleContext.from(
                     validationTest, contextExecutionResult,
                     candidateCollection == null ? Collections.emptyList()
                             : candidateCollection.getAssertions(), options);
-            assertionEligible = assertionEligible && hasAssertionOpportunity(oracleContext);
+            assertionEligible = assertionEligible && hasAssertionOpportunity(oracleContext, options);
             if (Properties.LlmPostProcessingScope.ASSERTION_ELIGIBLE_TESTS
                     == options.phaseBudget().scope()
                     && !assertionEligible) {
@@ -377,9 +392,40 @@ final class LlmTestPostProcessor {
         }
     }
 
+    private ExecutionResult executionResultWithFinalScope(TestChromosome chromosome,
+                                                          TestCase validationTest) {
+        ExecutionResult cached = chromosome.getLastExecutionResult();
+        if (cached != null && cached.getFinalScope() != null) {
+            return cached;
+        }
+        if (stabilityExecutionRunner == null || validationTest == null) {
+            return cached;
+        }
+        try {
+            return stabilityExecutionRunner.execute(validationTest);
+        } catch (RuntimeException | AssertionError e) {
+            logger.debug("Unified LLM post-processing could not refresh execution scope: {}",
+                    e.getMessage());
+            return cached;
+        }
+    }
+
     static boolean hasAssertionOpportunity(OracleContext context) {
+        return hasAssertionOpportunity(context, null);
+    }
+
+    static boolean hasAssertionOpportunity(OracleContext context, PostProcessingOptions options) {
         if (context == null) {
             return false;
+        }
+        if (options != null && options.oracleMode() == Properties.OracleMode.INTENDED) {
+            if (context.getStatements().isEmpty()) {
+                return false;
+            }
+            if (options.exceptionOracleEnabled()) {
+                return true;
+            }
+            return !context.getReferences().getVariableIds().isEmpty();
         }
         boolean hasObservedResult = hasRepresentableCandidateFact(context);
         for (OracleContext.Observation observation : context.getObservations()) {
@@ -672,6 +718,9 @@ final class LlmTestPostProcessor {
     private static boolean shouldRunAssertionFallback(boolean assertionEligible,
                                                       LlmPostProcessor.FallbackTrigger trigger,
                                                       PostProcessingOptions options) {
+        if (options.oracleMode() == Properties.OracleMode.INTENDED) {
+            return false;
+        }
         if (!options.features().assertions() || !assertionEligible) {
             return false;
         }

@@ -19,6 +19,7 @@
  */
 package org.evosuite.llm.postprocess;
 
+import org.evosuite.Properties;
 import org.evosuite.llm.PhaseDeadline;
 import org.evosuite.testcase.TestCase;
 
@@ -131,6 +132,9 @@ public final class LlmPostProcessingPhaseContext {
      * infrastructure reason. Deliberate size/call caps are not failures.
      */
     public boolean requiresStandardAssertionFallback() {
+        if (options.oracleMode() == Properties.OracleMode.INTENDED) {
+            return false;
+        }
         if (!options.features().assertions()) {
             return false;
         }

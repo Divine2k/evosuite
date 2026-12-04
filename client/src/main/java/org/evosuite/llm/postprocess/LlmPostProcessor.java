@@ -199,7 +199,7 @@ public class LlmPostProcessor {
 
         PostProcessingMetrics phaseMetrics = new LlmPostProcessingPhase(this, phaseContext,
                 new LlmTestPostProcessor(llmService, assertionCandidateRunner, assertionFallbackRunner,
-                        assertionValidator, phaseContext)).run(
+                        stabilityExecutionRunner, assertionValidator, phaseContext)).run(
                 suite, effectiveMinimizationResult);
         publishMetrics(phaseContext, phaseMetrics);
         return phaseMetrics.get(PostProcessingCounter.ASSERTIONS_APPLIED);
