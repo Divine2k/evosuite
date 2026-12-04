@@ -111,6 +111,12 @@ class LlmPostProcessorTest {
         Properties.LLM_POSTPROCESSING_ASSERTION_FALLBACK =
                 Properties.LlmPostProcessingAssertionFallback.NONE;
         Properties.LLM_POSTPROCESSING_SCOPE = Properties.LlmPostProcessingScope.ALL_TESTS;
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
         Properties.TARGET_CLASS = "com.example.Foo";
         LlmService.resetInstanceForTesting();
         previousClientNode = null;
@@ -142,6 +148,12 @@ class LlmPostProcessorTest {
         Properties.LLM_POSTPROCESSING_ASSERTION_FALLBACK =
                 Properties.LlmPostProcessingAssertionFallback.NONE;
         Properties.LLM_POSTPROCESSING_SCOPE = Properties.LlmPostProcessingScope.ALL_TESTS;
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
         Properties.TEST_NAMING_STRATEGY = Properties.TestNamingStrategy.NUMBERED;
         Properties.VARIABLE_NAMING_STRATEGY = Properties.VariableNamingStrategy.TYPE_BASED;
         LlmService.resetInstanceForTesting();
@@ -1718,6 +1730,134 @@ class LlmPostProcessorTest {
         assertNoAppliedPostProcessing(test);
     }
 
+    @Test
+    void intendedModeSkipsCandidateCollectionAndRefreshesScopeForValidation() {
+        Properties.LLM_POSTPROCESSING_ENABLED = true;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = null;
+        DefaultTestCase test = uninterpretedIntReturnTest();
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        suite.addTest(test);
+        markAllTestsExecutedNormally(suite);
+        QueueCapturingModel model = new QueueCapturingModel();
+        model.enqueue("{\"schemaVersion\":2,\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"EQUALS\",\"expected\":\"7\",\"actual\":\"v1\"}"
+                + "]}");
+        RecordingCandidateRunner candidateRunner =
+                new RecordingCandidateRunner(new CandidateAssertionCloneRunner(7));
+        RecordingStabilityRunner stabilityRunner =
+                new RecordingStabilityRunner(new FinalScopeStabilityRunner(7));
+        LlmPostProcessor phaseProcessor = new LlmPostProcessor(
+                createService(model, 5),
+                new RecordingFallbackRunner(0),
+                candidateRunner,
+                stabilityRunner,
+                new IntegerScopeAssertionEvaluationRunner(),
+                null,
+                null);
+
+        int applied = run(phaseProcessor, suite);
+
+        assertEquals(0, candidateRunner.calls);
+        assertEquals(2, stabilityRunner.calls);
+        assertEquals(1, applied);
+        assertEquals(1, test.getAssertions().size());
+        assertEquals(1, model.messages.size());
+        String userPrompt = model.messages.get(0).get(1).getContent();
+        assertTrue(userPrompt.contains("assertions"));
+        assertTrue(userPrompt.contains("EvoSuite-observed candidate facts:\nnone\n"));
+    }
+
+    @Test
+    void intendedModeWithRuntimeEvidenceEnabledStillCollectsCandidates() {
+        Properties.LLM_POSTPROCESSING_ENABLED = true;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        Properties.TARGET_CLASS = null;
+        DefaultTestCase test = uninterpretedIntReturnTest();
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        suite.addTest(test);
+        markAllTestsExecutedNormally(suite);
+        QueueCapturingModel model = new QueueCapturingModel();
+        model.enqueue("{\"schemaVersion\":2}");
+        RecordingCandidateRunner candidateRunner =
+                new RecordingCandidateRunner(new CandidateAssertionCloneRunner(7));
+        LlmPostProcessor phaseProcessor = processor(
+                createService(model, 5), new RecordingFallbackRunner(0), candidateRunner);
+
+        run(phaseProcessor, suite);
+
+        assertEquals(1, candidateRunner.calls);
+        assertTrue(test.getAssertions().isEmpty());
+    }
+
+    @Test
+    void intendedModeDisablesPerTestAndSuiteAssertionFallback() {
+        Properties.LLM_POSTPROCESSING_ENABLED = true;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.LLM_POSTPROCESSING_ASSERTION_FALLBACK =
+                Properties.LlmPostProcessingAssertionFallback.ON_NO_ACCEPTED_ASSERTIONS;
+        Properties.TARGET_CLASS = null;
+        DefaultTestCase noAssertionsTest = uninterpretedIntReturnTest();
+        DefaultTestCase failureTest = uninterpretedIntReturnTest();
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        suite.addTest(noAssertionsTest);
+        suite.addTest(failureTest);
+        markAllTestsExecutedNormally(suite);
+        QueueCapturingModel model = new QueueCapturingModel();
+        model.enqueue("{\"schemaVersion\":2}");
+        model.enqueue("not valid json");
+        RecordingFallbackRunner fallbackRunner = new RecordingFallbackRunner(1);
+        LlmPostProcessor phaseProcessor = processor(
+                createService(model, 5), fallbackRunner, new CandidateAssertionCloneRunner(7));
+        LlmPostProcessingPhaseContext phaseContext = phaseProcessor.createPhaseContext();
+
+        phaseProcessor.runUnifiedPostProcessing(suite, MinimizationResult.disabled(suite), phaseContext);
+
+        assertEquals(0, fallbackRunner.calls);
+        assertTrue(noAssertionsTest.getAssertions().isEmpty());
+        assertTrue(failureTest.getAssertions().isEmpty());
+        assertFalse(phaseContext.requiresStandardAssertionFallback());
+        assertFalse(phaseContext.shouldGenerateStandardAssertionsFor(failureTest));
+    }
+
+    @Test
+    void intendedModeRelaxesAssertionOpportunityWithoutRuntimeObservations() {
+        DefaultTestCase inputOnlyTest = singleIntTest(7);
+        ExecutionResult emptyExecution = new ExecutionResult(inputOnlyTest);
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        PostProcessingOptions regressionOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionContext = OracleContext.from(
+                inputOnlyTest, emptyExecution, Collections.emptyList(), regressionOptions);
+        assertFalse(LlmTestPostProcessor.hasAssertionOpportunity(regressionContext, regressionOptions));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        PostProcessingOptions intendedValueOptions = PostProcessingOptions.fromProperties();
+        OracleContext intendedValueContext = OracleContext.from(
+                inputOnlyTest, emptyExecution, Collections.emptyList(), intendedValueOptions);
+        assertTrue(LlmTestPostProcessor.hasAssertionOpportunity(intendedValueContext, intendedValueOptions));
+
+        DefaultTestCase voidOnlyTest = new DefaultTestCase();
+        voidOnlyTest.addStatement(new UninterpretedStatement(
+                voidOnlyTest, void.class, "System.gc();", Collections.emptyMap(), null));
+        ExecutionResult voidExecution = new ExecutionResult(voidOnlyTest);
+        OracleContext voidValueContext = OracleContext.from(
+                voidOnlyTest, voidExecution, Collections.emptyList(), intendedValueOptions);
+        assertFalse(LlmTestPostProcessor.hasAssertionOpportunity(voidValueContext, intendedValueOptions));
+
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        PostProcessingOptions intendedExceptionOptions = PostProcessingOptions.fromProperties();
+        OracleContext voidExceptionContext = OracleContext.from(
+                voidOnlyTest, voidExecution, Collections.emptyList(), intendedExceptionOptions);
+        assertTrue(LlmTestPostProcessor.hasAssertionOpportunity(voidExceptionContext, intendedExceptionOptions));
+    }
+
     private static ExecutionResult throwingResult(DefaultTestCase test) {
         ExecutionResult result = new ExecutionResult(test);
         result.reportNewThrownException(0, new RuntimeException("boom"));
@@ -1799,6 +1939,36 @@ class LlmPostProcessorTest {
         @Override
         public CompleteAssertionGenerator.CandidateCollection collectCandidates(TestCase test) {
             return null;
+        }
+    }
+
+    private static final class RecordingCandidateRunner implements LlmPostProcessor.AssertionCandidateRunner {
+        private final LlmPostProcessor.AssertionCandidateRunner delegate;
+        private int calls;
+
+        private RecordingCandidateRunner(LlmPostProcessor.AssertionCandidateRunner delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public CompleteAssertionGenerator.CandidateCollection collectCandidates(TestCase test) {
+            calls++;
+            return delegate.collectCandidates(test);
+        }
+    }
+
+    private static final class RecordingStabilityRunner implements LlmPostProcessor.StabilityExecutionRunner {
+        private final LlmPostProcessor.StabilityExecutionRunner delegate;
+        private int calls;
+
+        private RecordingStabilityRunner(LlmPostProcessor.StabilityExecutionRunner delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public ExecutionResult execute(TestCase test) {
+            calls++;
+            return delegate.execute(test);
         }
     }
 

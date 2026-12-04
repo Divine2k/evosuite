@@ -26,12 +26,19 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PostProcessingOptionsTest {
 
     private boolean originalEnabled;
     private Properties.LlmProvider originalProvider;
+    private Properties.OracleMode originalOracleMode;
+    private boolean originalIncludeClassJavadoc;
+    private boolean originalIncludeMethodJavadoc;
+    private boolean originalIncludeMethodComments;
+    private boolean originalIncludeRuntimeEvidence;
+    private boolean originalExceptionOracleEnabled;
     private int originalCallTimeout;
     private int originalObservationChars;
     private int originalMinimumFreeMemory;
@@ -41,6 +48,12 @@ class PostProcessingOptionsTest {
     void saveProperties() {
         originalEnabled = Properties.LLM_POSTPROCESSING_ENABLED;
         originalProvider = Properties.LLM_PROVIDER;
+        originalOracleMode = Properties.ORACLE_MODE;
+        originalIncludeClassJavadoc = Properties.INCLUDE_CLASS_JAVADOC;
+        originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
+        originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
+        originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+        originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
         originalCallTimeout = Properties.LLM_TIMEOUT_SECONDS;
         originalObservationChars = Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS;
         originalMinimumFreeMemory = Properties.MIN_FREE_MEM;
@@ -51,6 +64,12 @@ class PostProcessingOptionsTest {
     void restoreProperties() {
         Properties.LLM_POSTPROCESSING_ENABLED = originalEnabled;
         Properties.LLM_PROVIDER = originalProvider;
+        Properties.ORACLE_MODE = originalOracleMode;
+        Properties.INCLUDE_CLASS_JAVADOC = originalIncludeClassJavadoc;
+        Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
+        Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+        Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
         Properties.LLM_TIMEOUT_SECONDS = originalCallTimeout;
         Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS = originalObservationChars;
         Properties.MIN_FREE_MEM = originalMinimumFreeMemory;
@@ -109,5 +128,102 @@ class PostProcessingOptionsTest {
 
         assertTrue(enabled.assertionRepairEnabled());
         assertFalse(disabled.assertionRepairEnabled());
+    }
+
+    @Test
+    void regressionModeLocksEvidenceAndDisablesExceptionOracle() {
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+
+        assertEquals(Properties.OracleMode.REGRESSION, options.oracleMode());
+        assertFalse(options.evidencePolicy().includeClassJavadoc());
+        assertFalse(options.evidencePolicy().includeMethodJavadoc());
+        assertFalse(options.evidencePolicy().includeMethodComments());
+        assertTrue(options.evidencePolicy().includeRuntimeEvidence());
+        assertFalse(options.exceptionOracleEnabled());
+    }
+
+    @Test
+    void nullOracleModeFallsBackToRegression() {
+        Properties.ORACLE_MODE = null;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+
+        assertEquals(Properties.OracleMode.REGRESSION, options.oracleMode());
+        assertFalse(options.evidencePolicy().includeClassJavadoc());
+        assertFalse(options.evidencePolicy().includeMethodJavadoc());
+        assertFalse(options.evidencePolicy().includeMethodComments());
+        assertTrue(options.evidencePolicy().includeRuntimeEvidence());
+        assertFalse(options.exceptionOracleEnabled());
+    }
+
+    @Test
+    void intendedModeUsesConfiguredEvidenceTogglesAndFreezesSnapshot() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+
+        PostProcessingOptions defaults = PostProcessingOptions.fromProperties();
+
+        Properties.INCLUDE_CLASS_JAVADOC = false;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = false;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        PostProcessingOptions custom = PostProcessingOptions.fromProperties();
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = false;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+
+        assertEquals(Properties.OracleMode.INTENDED, defaults.oracleMode());
+        assertTrue(defaults.evidencePolicy().includeClassJavadoc());
+        assertTrue(defaults.evidencePolicy().includeMethodJavadoc());
+        assertTrue(defaults.evidencePolicy().includeMethodComments());
+        assertFalse(defaults.evidencePolicy().includeRuntimeEvidence());
+        assertFalse(defaults.exceptionOracleEnabled());
+
+        assertEquals(Properties.OracleMode.INTENDED, custom.oracleMode());
+        assertFalse(custom.evidencePolicy().includeClassJavadoc());
+        assertTrue(custom.evidencePolicy().includeMethodJavadoc());
+        assertFalse(custom.evidencePolicy().includeMethodComments());
+        assertTrue(custom.evidencePolicy().includeRuntimeEvidence());
+        assertTrue(custom.exceptionOracleEnabled());
+    }
+
+    @Test
+    void oracleModeAndEvidencePropertiesParseFromStringKeys() throws Exception {
+        Properties.getInstance().setValue("oracle_mode", "intended");
+        Properties.getInstance().setValue("include_class_javadoc", "false");
+        Properties.getInstance().setValue("include_method_javadoc", "false");
+        Properties.getInstance().setValue("include_method_comments", "true");
+        Properties.getInstance().setValue("include_runtime_evidence", "true");
+        Properties.getInstance().setValue("exception_oracle_enabled", "true");
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+
+        assertEquals(Properties.OracleMode.INTENDED, options.oracleMode());
+        assertFalse(options.evidencePolicy().includeClassJavadoc());
+        assertFalse(options.evidencePolicy().includeMethodJavadoc());
+        assertTrue(options.evidencePolicy().includeMethodComments());
+        assertTrue(options.evidencePolicy().includeRuntimeEvidence());
+        assertTrue(options.exceptionOracleEnabled());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> Properties.getInstance().setValue("oracle_mode", "invalid_mode"));
     }
 }

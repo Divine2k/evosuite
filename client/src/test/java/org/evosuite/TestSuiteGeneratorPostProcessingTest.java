@@ -19,6 +19,9 @@
  */
 package org.evosuite;
 
+import org.evosuite.llm.postprocess.LlmPostProcessingPhaseContext;
+import org.evosuite.llm.postprocess.LlmPostProcessor;
+import org.evosuite.testcase.DefaultTestCase;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,6 +35,7 @@ class TestSuiteGeneratorPostProcessingTest {
     private boolean originalPostProcessingEnabled;
     private boolean originalPostProcessingAssertions;
     private Properties.LlmProvider originalProvider;
+    private Properties.OracleMode originalOracleMode;
     private String originalReplayInput;
     private Properties.OracleReplayStrategy originalReplayStrategy;
 
@@ -41,6 +45,7 @@ class TestSuiteGeneratorPostProcessingTest {
         originalPostProcessingEnabled = Properties.LLM_POSTPROCESSING_ENABLED;
         originalPostProcessingAssertions = Properties.LLM_POSTPROCESSING_ASSERTIONS;
         originalProvider = Properties.LLM_PROVIDER;
+        originalOracleMode = Properties.ORACLE_MODE;
         originalReplayInput = Properties.ORACLE_REPLAY_INPUT;
         originalReplayStrategy = Properties.ORACLE_REPLAY_STRATEGY;
     }
@@ -51,6 +56,7 @@ class TestSuiteGeneratorPostProcessingTest {
         Properties.LLM_POSTPROCESSING_ENABLED = originalPostProcessingEnabled;
         Properties.LLM_POSTPROCESSING_ASSERTIONS = originalPostProcessingAssertions;
         Properties.LLM_PROVIDER = originalProvider;
+        Properties.ORACLE_MODE = originalOracleMode;
         Properties.ORACLE_REPLAY_INPUT = originalReplayInput;
         Properties.ORACLE_REPLAY_STRATEGY = originalReplayStrategy;
     }
@@ -102,5 +108,47 @@ class TestSuiteGeneratorPostProcessingTest {
         Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
 
         assertTrue(OraclePhase.shouldGenerateStandardAssertions(true));
+    }
+
+    @Test
+    void intendedModeSuppressesStandardAssertionsEvenWhenLlmUnavailableOrReplayActive() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.ASSERTIONS = true;
+        Properties.LLM_POSTPROCESSING_ENABLED = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = false;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.NONE;
+        Properties.ORACLE_REPLAY_INPUT = "";
+
+        assertFalse(OraclePhase.shouldGenerateStandardAssertions(false));
+        assertFalse(OraclePhase.shouldGenerateStandardAssertions(true));
+
+        Properties.ORACLE_REPLAY_INPUT = "suite.structural";
+        Properties.ORACLE_REPLAY_STRATEGY = Properties.OracleReplayStrategy.MUTATION_LLM;
+        assertFalse(OraclePhase.shouldGenerateStandardAssertions(true));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        assertTrue(OraclePhase.shouldGenerateStandardAssertions(false));
+    }
+
+    @Test
+    void intendedModeDisablesSuiteLevelStandardAssertionFallback() {
+        Properties.LLM_POSTPROCESSING_ENABLED = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        DefaultTestCase testCase = new DefaultTestCase();
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        LlmPostProcessor postProcessor = new LlmPostProcessor();
+        LlmPostProcessingPhaseContext intendedContext = postProcessor.createPhaseContext();
+        postProcessor.publishSkippedPostProcessingMetrics(intendedContext, "timeout", null);
+
+        assertFalse(intendedContext.requiresStandardAssertionFallback());
+        assertFalse(intendedContext.shouldGenerateStandardAssertionsFor(testCase));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        LlmPostProcessingPhaseContext regressionContext = postProcessor.createPhaseContext();
+        postProcessor.publishSkippedPostProcessingMetrics(regressionContext, "timeout", null);
+
+        assertTrue(regressionContext.requiresStandardAssertionFallback());
+        assertTrue(regressionContext.shouldGenerateStandardAssertionsFor(testCase));
     }
 }
