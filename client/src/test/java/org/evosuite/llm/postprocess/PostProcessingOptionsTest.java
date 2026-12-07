@@ -24,6 +24,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+import java.nio.file.Paths;
+import java.util.Arrays;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -43,6 +47,8 @@ class PostProcessingOptionsTest {
     private int originalObservationChars;
     private int originalMinimumFreeMemory;
     private String originalStaticAllowlist;
+    private String originalSourceRoots;
+    private String originalSourcePath;
 
     @BeforeEach
     void saveProperties() {
@@ -58,6 +64,8 @@ class PostProcessingOptionsTest {
         originalObservationChars = Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS;
         originalMinimumFreeMemory = Properties.MIN_FREE_MEM;
         originalStaticAllowlist = Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST;
+        originalSourceRoots = Properties.LLM_SOURCE_ROOTS;
+        originalSourcePath = Properties.LLM_SOURCE_PATH;
     }
 
     @AfterEach
@@ -74,6 +82,8 @@ class PostProcessingOptionsTest {
         Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS = originalObservationChars;
         Properties.MIN_FREE_MEM = originalMinimumFreeMemory;
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = originalStaticAllowlist;
+        Properties.LLM_SOURCE_ROOTS = originalSourceRoots;
+        Properties.LLM_SOURCE_PATH = originalSourcePath;
     }
 
     @Test
@@ -225,5 +235,28 @@ class PostProcessingOptionsTest {
 
         assertThrows(IllegalArgumentException.class,
                 () -> Properties.getInstance().setValue("oracle_mode", "invalid_mode"));
+    }
+
+    @Test
+    void sourceRootsAndSourcePathAreParsedDeduplicatedAndFrozen() throws Exception {
+        String rootA = Paths.get("modules", "cut", "src", "main", "java").toString();
+        String rootB = Paths.get("modules", "dep", "src", "main", "java").toString();
+        String duplicateA = Paths.get("modules", "cut", ".", "src", "main", "java").toString();
+        String configuredRoots = " " + rootA + File.pathSeparator + File.pathSeparator
+                + rootB + File.pathSeparator + duplicateA + " ";
+        String explicitFile = Paths.get("single", "Target.java").toString();
+
+        Properties.getInstance().setValue("llm_source_roots", configuredRoots);
+        Properties.getInstance().setValue("llm_source_path", " " + explicitFile + " ");
+
+        PostProcessingOptions snapshot = PostProcessingOptions.fromProperties();
+
+        Properties.LLM_SOURCE_ROOTS = Paths.get("other", "src").toString();
+        Properties.LLM_SOURCE_PATH = Paths.get("other", "Other.java").toString();
+
+        assertEquals(
+                Arrays.asList(Paths.get(rootA).normalize(), Paths.get(rootB).normalize()),
+                snapshot.sourceRoots());
+        assertEquals(explicitFile, snapshot.sourcePath());
     }
 }

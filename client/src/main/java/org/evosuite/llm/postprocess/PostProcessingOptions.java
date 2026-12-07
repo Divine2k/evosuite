@@ -21,10 +21,16 @@ package org.evosuite.llm.postprocess;
 
 import org.evosuite.Properties;
 
+import java.io.File;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Immutable snapshot of the configuration used by one post-processing phase.
@@ -40,6 +46,8 @@ public final class PostProcessingOptions {
     private final PhaseBudget phaseBudget;
     private final RepairFallbackPolicy repairFallbackPolicy;
     private final EvidencePolicy evidencePolicy;
+    private final List<Path> sourceRoots;
+    private final String sourcePath;
     private final String targetClass;
     private final boolean enabled;
     private final Properties.LlmProvider provider;
@@ -51,6 +59,7 @@ public final class PostProcessingOptions {
     private PostProcessingOptions(Features features, ContextLimits contextLimits,
                                   AssertionPolicy assertionPolicy, PhaseBudget phaseBudget,
                                   RepairFallbackPolicy repairFallbackPolicy, EvidencePolicy evidencePolicy,
+                                  List<Path> sourceRoots, String sourcePath,
                                   String targetClass, boolean enabled, Properties.LlmProvider provider,
                                   Properties.OracleMode oracleMode, boolean exceptionOracleEnabled,
                                   int callTimeoutSeconds, long minimumFreeMemoryBytes) {
@@ -62,6 +71,10 @@ public final class PostProcessingOptions {
         this.evidencePolicy = evidencePolicy == null
                 ? new EvidencePolicy(false, false, false, true)
                 : evidencePolicy;
+        this.sourceRoots = sourceRoots == null
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(sourceRoots));
+        this.sourcePath = sourcePath == null ? "" : sourcePath.trim();
         this.targetClass = targetClass == null ? "" : targetClass;
         this.enabled = enabled;
         this.provider = provider == null ? Properties.LlmProvider.NONE : provider;
@@ -132,6 +145,8 @@ public final class PostProcessingOptions {
                         Properties.LLM_POSTPROCESSING_REPAIR_POLICY,
                         Properties.LLM_POSTPROCESSING_ASSERTION_FALLBACK),
                 evidencePolicy,
+                parsePathList(Properties.LLM_SOURCE_ROOTS),
+                Properties.LLM_SOURCE_PATH,
                 Properties.TARGET_CLASS,
                 Properties.LLM_POSTPROCESSING_ENABLED,
                 Properties.LLM_PROVIDER,
@@ -174,6 +189,14 @@ public final class PostProcessingOptions {
 
     public EvidencePolicy evidencePolicy() {
         return evidencePolicy;
+    }
+
+    public List<Path> sourceRoots() {
+        return sourceRoots;
+    }
+
+    public String sourcePath() {
+        return sourcePath;
     }
 
     public String targetClass() {
@@ -604,5 +627,18 @@ public final class PostProcessingOptions {
             }
         }
         return Collections.unmodifiableSet(result);
+    }
+
+    private static List<Path> parsePathList(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<Path> result = new LinkedHashSet<>();
+        for (String item : value.split(Pattern.quote(File.pathSeparator))) {
+            if (item != null && !item.trim().isEmpty()) {
+                result.add(Paths.get(item.trim()).normalize());
+            }
+        }
+        return Collections.unmodifiableList(new ArrayList<>(result));
     }
 }

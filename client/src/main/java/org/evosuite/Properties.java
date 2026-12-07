@@ -1730,6 +1730,11 @@ public class Properties {
             description = "Optional explicit source path for including SUT source code in prompts")
     public static String LLM_SOURCE_PATH = "";
 
+    @Parameter(key = "llm_source_roots", group = "LLM",
+            description = "Optional path-separator-delimited source root directories "
+                    + "for resolving declaring-class Java files")
+    public static String LLM_SOURCE_ROOTS = "";
+
     public enum LlmSutContextMode {
         SIGNATURE_ONLY, BYTECODE_DISASSEMBLED, DECOMPILED_SOURCE, SOURCE_CODE
     }
