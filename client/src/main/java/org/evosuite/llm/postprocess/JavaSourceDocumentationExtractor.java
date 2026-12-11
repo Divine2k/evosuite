@@ -514,6 +514,7 @@ public final class JavaSourceDocumentationExtractor {
         private final List<String> attachedComments;
         private final List<String> bodyComments;
 
+        /** Creates an immutable container holding extracted documentation buckets for a member. */
         public MemberDocumentation(String classJavadoc,
                                    String memberJavadoc,
                                    List<String> attachedComments,
