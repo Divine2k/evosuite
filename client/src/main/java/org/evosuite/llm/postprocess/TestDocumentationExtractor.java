@@ -126,14 +126,18 @@ public final class TestDocumentationExtractor {
         }
         DocumentationCoverageOutcome outcome = classifyOutcome(
                 entries.size(), fullyDocumentedCount, anyDocumentedCount, cutContext.classJavadoc != null);
-        logTestSummary(outcome, fullyDocumentedCount, anyDocumentedCount, entries, cutContext);
-        return new TestDocumentationResult(
+        TestDocumentationResult result = new TestDocumentationResult(
                 options.targetClass(),
                 cutContext.classJavadoc,
                 cutContext.reasonCode,
                 cutContext.detail,
                 entries,
                 outcome);
+        logTestSummary(outcome, fullyDocumentedCount, anyDocumentedCount, entries, cutContext);
+        logger.debug("Documentation extraction stats for target={}: {}",
+                options.targetClass(),
+                result.statistics().toSummaryString());
+        return result;
     }
 
     /** Extracts documentation or best-effort fallback details for a single statement. */
@@ -661,6 +665,7 @@ public final class TestDocumentationExtractor {
         private final String cutDetail;
         private final List<StatementDocumentation> entries;
         private final DocumentationCoverageOutcome coverageOutcome;
+        private final DocumentationExtractionStatistics statistics;
 
         /** Creates an immutable test-level documentation extraction result. */
         public TestDocumentationResult(String targetClass,
@@ -677,6 +682,7 @@ public final class TestDocumentationExtractor {
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(entries));
             this.coverageOutcome = coverageOutcome;
+            this.statistics = DocumentationExtractionStatistics.from(this);
         }
 
         public String targetClass() {
@@ -701,6 +707,10 @@ public final class TestDocumentationExtractor {
 
         public DocumentationCoverageOutcome coverageOutcome() {
             return coverageOutcome;
+        }
+
+        public DocumentationExtractionStatistics statistics() {
+            return statistics;
         }
 
         public boolean shouldProceedWithPrompt() {
