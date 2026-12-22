@@ -24,7 +24,10 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.URL;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -425,12 +428,19 @@ public class SourceCodeProvider {
     }
 
     private String readDeclaredPackage(Path file) {
-        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(Files.newInputStream(file), decoder))) {
             boolean inBlockComment = false;
             String line;
             int lineCount = 0;
             while ((line = reader.readLine()) != null && lineCount < MAX_PACKAGE_SCAN_LINES) {
                 lineCount++;
+                if (lineCount == 1 && !line.isEmpty() && line.charAt(0) == '\uFEFF') {
+                    line = line.substring(1);
+                }
                 StringBuilder cleaned = new StringBuilder();
                 int index = 0;
                 while (index < line.length()) {

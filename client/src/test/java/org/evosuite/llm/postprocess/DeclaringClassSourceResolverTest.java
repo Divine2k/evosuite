@@ -17,12 +17,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -204,6 +210,45 @@ class DeclaringClassSourceResolverTest {
         assertEquals(-1, resolved.get().statementPosition());
         assertEquals(ResolverDependencyFixture.class, resolved.get().declaringClass());
         assertEquals(depFile.normalize(), resolved.get().resolution().sourcePath().get());
+    }
+
+    @Test
+    void resolveClassUpgradesCachedNameOnlyNotFoundForJarLoadedClass() throws Exception {
+        Path jarSrcRoot = tempDir.resolve("jar-src");
+        Path jarClasses = tempDir.resolve("jar-classes");
+        Files.createDirectories(jarClasses);
+        String relativeJava = "com/example/externaljar/JarOnlyFixture.java";
+        Path javaFile = writeJavaFile(jarSrcRoot, relativeJava,
+                "package com.example.externaljar;\npublic class JarOnlyFixture {}\n");
+
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertTrue(compiler != null);
+        int compileCode = compiler.run(null, null, null,
+                "-d", jarClasses.toString(),
+                javaFile.toString());
+        assertEquals(0, compileCode);
+
+        Path classFile = jarClasses.resolve("com/example/externaljar/JarOnlyFixture.class");
+        Path jarFile = tempDir.resolve("external-fixture.jar");
+        try (JarOutputStream jarOut = new JarOutputStream(Files.newOutputStream(jarFile))) {
+            jarOut.putNextEntry(new JarEntry("com/example/externaljar/JarOnlyFixture.class"));
+            jarOut.write(Files.readAllBytes(classFile));
+            jarOut.closeEntry();
+        }
+
+        Properties.LLM_SOURCE_ROOTS = tempDir.resolve("empty-src").toString();
+        Properties.LLM_SOURCE_PATH = "";
+        DeclaringClassSourceResolver resolver = new DeclaringClassSourceResolver(
+                new SourceCodeProvider(tempDir), PostProcessingOptions.fromProperties());
+
+        String className = "com.example.externaljar.JarOnlyFixture";
+        assertEquals(ResolutionStatus.NOT_FOUND, resolver.resolveClassName(className).status());
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[] {jarFile.toUri().toURL()}, null)) {
+            Class<?> jarLoadedClass = Class.forName(className, false, loader);
+            assertEquals(ResolutionStatus.EXTERNAL_CLASS, resolver.resolveClass(jarLoadedClass).status());
+            assertEquals(ResolutionStatus.EXTERNAL_CLASS, resolver.resolveClassName(className).status());
+        }
     }
 
     private static Path writeJavaFile(Path root, String relativePath, String content) throws Exception {

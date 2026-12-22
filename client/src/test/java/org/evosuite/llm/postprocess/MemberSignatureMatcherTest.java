@@ -304,6 +304,94 @@ class MemberSignatureMatcherTest {
         assertEquals(MatchStatus.NOT_FOUND, mismatch.status());
     }
 
+    @Test
+    void doesNotLetSupertypeSimpleNameShadowExplicitImportsForSelfOrQualifiedNestedTypes() throws Exception {
+        String listSource = String.join("\n",
+                "package org.evosuite.llm.postprocess;",
+                "import java.awt.List;",
+                "public abstract class MatcherShadowedListFixture implements java.util.List<String> {",
+                "    /** Imported java.awt.List overload. */",
+                "    public void consume(List value) {}",
+                "    /** Fully-qualified java.util.List overload. */",
+                "    public void consume(java.util.List<String> value) {}",
+                "}");
+
+        CompilationUnit listCu = extractor.parse(listSource).compilationUnit().get();
+        TypeDeclaration<?> listType = extractor
+                .findTypeDeclaration(listCu, MatcherShadowedListFixture.class.getName()).get();
+
+        assertMatchedJavadoc(listCu, listType,
+                MatcherShadowedListFixture.class.getMethod("consume", java.awt.List.class),
+                "Imported java.awt.List overload.");
+        assertMatchedJavadoc(listCu, listType,
+                MatcherShadowedListFixture.class.getMethod("consume", java.util.List.class),
+                "Fully-qualified java.util.List overload.");
+
+        String mapSource = String.join("\n",
+                "package org.evosuite.llm.postprocess;",
+                "import org.evosuite.llm.postprocess.MatcherShadowHolder.Map;",
+                "public abstract class MatcherShadowedMapFixture implements java.util.Map<String, String> {",
+                "    /** Imported Map.Entry overload. */",
+                "    public void handle(Map.Entry value) {}",
+                "    /** Fully-qualified java.util.Map.Entry overload. */",
+                "    public void handle(java.util.Map.Entry<String, String> value) {}",
+                "    /** Inherited unqualified Entry from java.util.Map. */",
+                "    public void handleInherited(Entry<String, String> value) {}",
+                "}");
+
+        CompilationUnit mapCu = extractor.parse(mapSource).compilationUnit().get();
+        TypeDeclaration<?> mapType = extractor
+                .findTypeDeclaration(mapCu, MatcherShadowedMapFixture.class.getName()).get();
+
+        assertMatchedJavadoc(mapCu, mapType,
+                MatcherShadowedMapFixture.class.getMethod("handle", MatcherShadowHolder.Map.Entry.class),
+                "Imported Map.Entry overload.");
+        assertMatchedJavadoc(mapCu, mapType,
+                MatcherShadowedMapFixture.class.getMethod("handle", java.util.Map.Entry.class),
+                "Fully-qualified java.util.Map.Entry overload.");
+        assertMatchedJavadoc(mapCu, mapType,
+                MatcherShadowedMapFixture.class.getMethod("handleInherited", java.util.Map.Entry.class),
+                "Inherited unqualified Entry from java.util.Map.");
+    }
+
+    @Test
+    void matchesSubclassQualifiedInheritedNestedTypeAndRespectsHiddenNestedType() throws Exception {
+        String inheritedSource = String.join("\n",
+                "package org.evosuite.llm.postprocess;",
+                "public class MatcherQualifiedInheritedSubFixture extends MatcherInheritedBaseFixture {",
+                "    /** Qualified via subclass name. */",
+                "    public int consumeQualified(MatcherQualifiedInheritedSubFixture.Token token) { return 1; }",
+                "}");
+        CompilationUnit inheritedCu = extractor.parse(inheritedSource).compilationUnit().get();
+        TypeDeclaration<?> inheritedType = extractor
+                .findTypeDeclaration(inheritedCu, MatcherQualifiedInheritedSubFixture.class.getName()).get();
+
+        assertMatchedJavadoc(inheritedCu, inheritedType,
+                MatcherQualifiedInheritedSubFixture.class.getMethod(
+                        "consumeQualified", MatcherInheritedBaseFixture.Token.class),
+                "Qualified via subclass name.");
+
+        String hidingSource = String.join("\n",
+                "package org.evosuite.llm.postprocess;",
+                "public class MatcherHidingSubFixture extends MatcherInheritedBaseFixture {",
+                "    public static class Token {}",
+                "    /** Subclass hidden Token overload. */",
+                "    public int consume(MatcherHidingSubFixture.Token token) { return 1; }",
+                "    /** Base Token overload. */",
+                "    public int consume(MatcherInheritedBaseFixture.Token token) { return 2; }",
+                "}");
+        CompilationUnit hidingCu = extractor.parse(hidingSource).compilationUnit().get();
+        TypeDeclaration<?> hidingType = extractor
+                .findTypeDeclaration(hidingCu, MatcherHidingSubFixture.class.getName()).get();
+
+        assertMatchedJavadoc(hidingCu, hidingType,
+                MatcherHidingSubFixture.class.getMethod("consume", MatcherHidingSubFixture.Token.class),
+                "Subclass hidden Token overload.");
+        assertMatchedJavadoc(hidingCu, hidingType,
+                MatcherHidingSubFixture.class.getMethod("consume", MatcherInheritedBaseFixture.Token.class),
+                "Base Token overload.");
+    }
+
     private void assertMatchedJavadoc(CompilationUnit cu,
                                       TypeDeclaration<?> type,
                                       Method method,
@@ -409,5 +497,50 @@ class MatcherInheritedSubFixture extends MatcherInheritedBaseFixture {
 
     public int consume(Token token) {
         return 1;
+    }
+}
+
+class MatcherShadowHolder {
+    public static class Map {
+        public static class Entry {
+        }
+    }
+}
+
+abstract class MatcherShadowedListFixture implements java.util.List<String> {
+    public void consume(java.awt.List value) {
+    }
+
+    public void consume(java.util.List<String> value) {
+    }
+}
+
+abstract class MatcherShadowedMapFixture implements java.util.Map<String, String> {
+    public void handle(MatcherShadowHolder.Map.Entry value) {
+    }
+
+    public void handle(java.util.Map.Entry<String, String> value) {
+    }
+
+    public void handleInherited(java.util.Map.Entry<String, String> value) {
+    }
+}
+
+class MatcherQualifiedInheritedSubFixture extends MatcherInheritedBaseFixture {
+    public int consumeQualified(MatcherQualifiedInheritedSubFixture.Token token) {
+        return 1;
+    }
+}
+
+class MatcherHidingSubFixture extends MatcherInheritedBaseFixture {
+    public static class Token {
+    }
+
+    public int consume(MatcherHidingSubFixture.Token token) {
+        return 1;
+    }
+
+    public int consume(MatcherInheritedBaseFixture.Token token) {
+        return 2;
     }
 }

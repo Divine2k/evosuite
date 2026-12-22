@@ -1,6 +1,7 @@
 package org.evosuite.llm.postprocess;
 
 import org.evosuite.llm.prompt.SourceCodeProvider;
+import org.evosuite.llm.prompt.SourceCodeProvider.ResolutionStatus;
 import org.evosuite.llm.prompt.SourceCodeProvider.SourceResolutionResult;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.statements.ConstructorStatement;
@@ -24,7 +25,7 @@ public final class DeclaringClassSourceResolver {
 
     private final SourceCodeProvider sourceCodeProvider;
     private final List<Path> effectiveSourceRoots;
-    private final Map<String, SourceResolutionResult> resolutionCache = new ConcurrentHashMap<>();
+    private final Map<String, CachedResolution> resolutionCache = new ConcurrentHashMap<>();
 
     public DeclaringClassSourceResolver(PostProcessingOptions options) {
         this(new SourceCodeProvider(), options);
@@ -63,9 +64,15 @@ public final class DeclaringClassSourceResolver {
         if (declaringClass == null || declaringClass.isPrimitive() || declaringClass.isArray()) {
             return sourceCodeProvider.resolveSource(declaringClass, effectiveSourceRoots);
         }
-        return resolutionCache.computeIfAbsent(
-                declaringClass.getName(),
-                ignored -> sourceCodeProvider.resolveSource(declaringClass, effectiveSourceRoots));
+        CachedResolution cached = resolutionCache.compute(declaringClass.getName(), (ignored, existing) -> {
+            if (existing != null
+                    && (existing.classBacked || existing.result.status() != ResolutionStatus.NOT_FOUND)) {
+                return existing;
+            }
+            return new CachedResolution(
+                    sourceCodeProvider.resolveSource(declaringClass, effectiveSourceRoots), true);
+        });
+        return cached.result;
     }
 
     /** Resolves and caches the source file for the given class name. */
@@ -73,9 +80,12 @@ public final class DeclaringClassSourceResolver {
         if (className == null) {
             return sourceCodeProvider.resolveSource((String) null, effectiveSourceRoots);
         }
-        return resolutionCache.computeIfAbsent(
-                className,
-                name -> sourceCodeProvider.resolveSource(name, effectiveSourceRoots));
+        String key = className.trim();
+        CachedResolution cached = resolutionCache.computeIfAbsent(
+                key,
+                name -> new CachedResolution(
+                        sourceCodeProvider.resolveSource(name, effectiveSourceRoots), false));
+        return cached.result;
     }
 
     /** Resolves the declaring-class source file for a single statement. */
@@ -129,6 +139,16 @@ public final class DeclaringClassSourceResolver {
             roots.add(Paths.get(sourcePath).normalize());
         }
         return Collections.unmodifiableList(new ArrayList<>(roots));
+    }
+
+    private static final class CachedResolution {
+        private final SourceResolutionResult result;
+        private final boolean classBacked;
+
+        private CachedResolution(SourceResolutionResult result, boolean classBacked) {
+            this.result = result;
+            this.classBacked = classBacked;
+        }
     }
 
     public static final class StatementSourceResolution {

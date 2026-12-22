@@ -249,6 +249,38 @@ class SourceCodeProviderTest {
         assertEquals(providedExternal.normalize(), resolvedWhenProvided.sourcePath().get());
     }
 
+    @Test
+    void matchesSingleFileRootWithLatin1HeaderCommentAndUtf8Bom() throws Exception {
+        Path latin1File = tempDir.resolve("latin1/LatinHeader.java");
+        Files.createDirectories(latin1File.getParent());
+        byte[] latin1Bytes = "/* Copyright \u00A9 2005 S\u00E9bastien */\npackage com.example;\npublic class LatinHeader {}\n"
+                .getBytes(StandardCharsets.ISO_8859_1);
+        Files.write(latin1File, latin1Bytes);
+
+        Path bomFile = tempDir.resolve("bom/BomHeader.java");
+        Files.createDirectories(bomFile.getParent());
+        byte[] bomPrefix = new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+        byte[] bomBody = "package com.example;\npublic class BomHeader {}\n".getBytes(StandardCharsets.UTF_8);
+        byte[] bomBytes = new byte[bomPrefix.length + bomBody.length];
+        System.arraycopy(bomPrefix, 0, bomBytes, 0, bomPrefix.length);
+        System.arraycopy(bomBody, 0, bomBytes, bomPrefix.length, bomBody.length);
+        Files.write(bomFile, bomBytes);
+
+        SourceCodeProvider provider = new SourceCodeProvider(tempDir);
+
+        SourceResolutionResult latin1Result = provider.resolveSource(
+                "com.example.LatinHeader", Collections.singletonList(latin1File));
+        assertEquals(ResolutionStatus.FOUND, latin1Result.status());
+        assertEquals(latin1File.normalize(), latin1Result.sourcePath().get());
+        assertTrue(latin1Result.sourceCode().isPresent());
+
+        SourceResolutionResult bomResult = provider.resolveSource(
+                "com.example.BomHeader", Collections.singletonList(bomFile));
+        assertEquals(ResolutionStatus.FOUND, bomResult.status());
+        assertEquals(bomFile.normalize(), bomResult.sourcePath().get());
+        assertTrue(bomResult.sourceCode().isPresent());
+    }
+
     private static Path writeJavaFile(Path root, String relativePath, String content) throws Exception {
         Path file = root.resolve(relativePath);
         Files.createDirectories(file.getParent());

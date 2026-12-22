@@ -122,7 +122,7 @@ public final class MemberSignatureMatcher {
                                            boolean reflectionVarArgs,
                                            String memberName) {
         ImportIndex imports = ImportIndex.from(compilationUnit);
-        Set<Class<?>> visibleOwners = collectVisibleOwnerTypes(declaringClass);
+        VisibleTypeScope visibleScope = collectVisibleTypeScope(declaringClass);
         List<CallableDeclaration<?>> exactMatches = new ArrayList<>();
         List<CallableDeclaration<?>> fallbackMatches = new ArrayList<>();
 
@@ -131,7 +131,7 @@ public final class MemberSignatureMatcher {
                     candidate,
                     declaringType,
                     imports,
-                    visibleOwners,
+                    visibleScope,
                     expectedParams,
                     reflectionVarArgs);
             if (quality == MatchQuality.EXACT) {
@@ -161,7 +161,7 @@ public final class MemberSignatureMatcher {
     private MatchQuality evaluateCandidate(CallableDeclaration<?> candidate,
                                            TypeDeclaration<?> declaringType,
                                            ImportIndex imports,
-                                           Set<Class<?>> visibleOwners,
+                                           VisibleTypeScope visibleScope,
                                            Class<?>[] expectedParams,
                                            boolean reflectionVarArgs) {
         NodeList<Parameter> astParams = candidate.getParameters();
@@ -180,7 +180,7 @@ public final class MemberSignatureMatcher {
                     expectedParams[i],
                     typeParameters,
                     imports,
-                    visibleOwners);
+                    visibleScope);
             if (paramQuality == MatchQuality.NONE) {
                 return MatchQuality.NONE;
             }
@@ -195,7 +195,7 @@ public final class MemberSignatureMatcher {
                                         Class<?> reflectionType,
                                         Map<String, TypeParameter> typeParameters,
                                         ImportIndex imports,
-                                        Set<Class<?>> visibleOwners) {
+                                        VisibleTypeScope visibleScope) {
         int refDims = 0;
         Class<?> refComponent = reflectionType;
         while (refComponent.isArray()) {
@@ -216,20 +216,20 @@ public final class MemberSignatureMatcher {
         if (astType.primitive) {
             return MatchQuality.NONE;
         }
-        return matchReferenceType(astType.name, refComponent, imports, visibleOwners);
+        return matchReferenceType(astType.name, refComponent, imports, visibleScope);
     }
 
     private MatchQuality matchReferenceType(String astName,
                                             Class<?> refComponent,
                                             ImportIndex imports,
-                                            Set<Class<?>> visibleOwners) {
+                                            VisibleTypeScope visibleScope) {
         String binaryName = refComponent.getName();
         String canonicalName = canonicalClassName(refComponent);
         if (astName.equals(canonicalName) || astName.equals(binaryName)) {
             return MatchQuality.EXACT;
         }
 
-        if (matchesVisibleMemberOrEnclosingType(astName, refComponent, visibleOwners)) {
+        if (matchesVisibleMemberOrEnclosingType(astName, refComponent, visibleScope)) {
             return MatchQuality.EXACT;
         }
 
@@ -271,33 +271,78 @@ public final class MemberSignatureMatcher {
 
     private static boolean matchesVisibleMemberOrEnclosingType(String astName,
                                                                Class<?> refComponent,
-                                                               Set<Class<?>> visibleOwners) {
-        if (visibleOwners.contains(refComponent) && astName.equals(refComponent.getSimpleName())) {
+                                                               VisibleTypeScope visibleScope) {
+        if (visibleScope.enclosingTypes.contains(refComponent) && astName.equals(refComponent.getSimpleName())) {
             return true;
         }
         StringBuilder suffix = new StringBuilder(refComponent.getSimpleName());
+        Class<?> member = refComponent;
         Class<?> owner = refComponent.getDeclaringClass();
         while (owner != null) {
-            if (visibleOwners.contains(owner)) {
+            if (visibleScope.enclosingTypes.contains(owner)) {
                 if (astName.equals(suffix.toString())) {
                     return true;
                 }
                 if (astName.equals(owner.getSimpleName() + "." + suffix)) {
                     return true;
                 }
+            } else if (visibleScope.inheritedSupertypes.contains(owner)) {
+                String suffixName = suffix.toString();
+                for (Class<?> enclosing : visibleScope.enclosingTypes) {
+                    if (owner.isAssignableFrom(enclosing)
+                            && !isNestedTypeHiddenInSubtype(enclosing, owner, member.getSimpleName())
+                            && (astName.equals(suffixName)
+                                    || astName.equals(enclosing.getSimpleName() + "." + suffixName))) {
+                        return true;
+                    }
+                }
             }
             suffix.insert(0, owner.getSimpleName() + ".");
+            member = owner;
             owner = owner.getDeclaringClass();
         }
         return false;
     }
 
-    private static Set<Class<?>> collectVisibleOwnerTypes(Class<?> declaringClass) {
-        Set<Class<?>> owners = new LinkedHashSet<>();
+    private static boolean isNestedTypeHiddenInSubtype(Class<?> subtype,
+                                                       Class<?> supertype,
+                                                       String nestedSimpleName) {
+        Set<Class<?>> visited = new HashSet<>();
+        Deque<Class<?>> queue = new ArrayDeque<>();
+        visited.add(subtype);
+        queue.add(subtype);
+        while (!queue.isEmpty()) {
+            Class<?> current = queue.poll();
+            if (current == supertype || !supertype.isAssignableFrom(current)) {
+                continue;
+            }
+            for (Class<?> declared : current.getDeclaredClasses()) {
+                if (nestedSimpleName.equals(declared.getSimpleName())) {
+                    return true;
+                }
+            }
+            Class<?> superClass = current.getSuperclass();
+            if (superClass != null && visited.add(superClass)) {
+                queue.add(superClass);
+            }
+            for (Class<?> iface : current.getInterfaces()) {
+                if (iface != null && visited.add(iface)) {
+                    queue.add(iface);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static VisibleTypeScope collectVisibleTypeScope(Class<?> declaringClass) {
+        Set<Class<?>> enclosingTypes = new LinkedHashSet<>();
+        Set<Class<?>> inheritedSupertypes = new LinkedHashSet<>();
+        Set<Class<?>> visited = new LinkedHashSet<>();
         Deque<Class<?>> queue = new ArrayDeque<>();
         Class<?> enclosing = declaringClass;
         while (enclosing != null) {
-            if (owners.add(enclosing)) {
+            if (enclosingTypes.add(enclosing)) {
+                visited.add(enclosing);
                 queue.add(enclosing);
             }
             enclosing = enclosing.getEnclosingClass();
@@ -305,16 +350,28 @@ public final class MemberSignatureMatcher {
         while (!queue.isEmpty()) {
             Class<?> current = queue.poll();
             Class<?> superClass = current.getSuperclass();
-            if (superClass != null && owners.add(superClass)) {
+            if (superClass != null && visited.add(superClass)) {
+                inheritedSupertypes.add(superClass);
                 queue.add(superClass);
             }
             for (Class<?> iface : current.getInterfaces()) {
-                if (iface != null && owners.add(iface)) {
+                if (iface != null && visited.add(iface)) {
+                    inheritedSupertypes.add(iface);
                     queue.add(iface);
                 }
             }
         }
-        return owners;
+        return new VisibleTypeScope(enclosingTypes, inheritedSupertypes);
+    }
+
+    private static final class VisibleTypeScope {
+        private final Set<Class<?>> enclosingTypes;
+        private final Set<Class<?>> inheritedSupertypes;
+
+        private VisibleTypeScope(Set<Class<?>> enclosingTypes, Set<Class<?>> inheritedSupertypes) {
+            this.enclosingTypes = enclosingTypes;
+            this.inheritedSupertypes = inheritedSupertypes;
+        }
     }
 
     private static ErasedAstType eraseAstType(Type type,
