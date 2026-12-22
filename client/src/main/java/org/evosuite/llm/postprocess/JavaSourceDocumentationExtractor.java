@@ -569,8 +569,12 @@ public final class JavaSourceDocumentationExtractor {
             return hasAttachedComments() || hasBodyComments();
         }
 
+        public boolean hasMemberDocumentation() {
+            return hasMemberJavadoc() || hasAnyMethodComments();
+        }
+
         public boolean hasAnyDocumentation() {
-            return hasClassJavadoc() || hasMemberJavadoc() || hasAnyMethodComments();
+            return hasClassJavadoc() || hasMemberDocumentation();
         }
 
         /** Checks whether any documentation enabled by the given evidence policy is present. */
