@@ -1777,6 +1777,47 @@ class LlmPostProcessorTest {
     }
 
     @Test
+    void intendedModeRefreshesScopeWhenCachedResultBelongsToOriginalUnclonedTest() {
+        Properties.LLM_POSTPROCESSING_ENABLED = true;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = null;
+        DefaultTestCase test = uninterpretedIntReturnTest();
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        TestChromosome chromosome = suite.addTest(test);
+        ExecutionResult cached = new ExecutionResult(test);
+        Scope cachedScope = new Scope();
+        cachedScope.setObject(test.getStatement(0).getReturnValue(), 7);
+        cachedScope.setObject(test.getStatement(1).getReturnValue(), 7);
+        cached.setFinalScope(cachedScope);
+        chromosome.setLastExecutionResult(cached);
+        QueueCapturingModel model = new QueueCapturingModel();
+        model.enqueue("{\"schemaVersion\":2,\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"EQUALS\",\"expected\":\"7\",\"actual\":\"v1\"}"
+                + "]}");
+        RecordingCandidateRunner candidateRunner =
+                new RecordingCandidateRunner(new CandidateAssertionCloneRunner(7));
+        RecordingStabilityRunner stabilityRunner =
+                new RecordingStabilityRunner(new FinalScopeStabilityRunner(7));
+        LlmPostProcessor phaseProcessor = new LlmPostProcessor(
+                createService(model, 5),
+                new RecordingFallbackRunner(0),
+                candidateRunner,
+                stabilityRunner,
+                new IntegerScopeAssertionEvaluationRunner(),
+                null,
+                null);
+
+        int applied = run(phaseProcessor, suite);
+
+        assertEquals(0, candidateRunner.calls);
+        assertEquals(2, stabilityRunner.calls);
+        assertEquals(1, applied);
+        assertEquals(1, test.getAssertions().size());
+    }
+
+    @Test
     void intendedModeWithRuntimeEvidenceEnabledStillCollectsCandidates() {
         Properties.LLM_POSTPROCESSING_ENABLED = true;
         Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
@@ -1855,6 +1896,54 @@ class LlmPostProcessorTest {
         } finally {
             Properties.LLM_SOURCE_ROOTS = originalSourceRoots;
         }
+    }
+
+    @Test
+    void intendedModeSkipsDocumentationExtractionForSkippedTests() {
+        Properties.LLM_POSTPROCESSING_ENABLED = true;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        Properties.LLM_POSTPROCESSING_SCOPE = Properties.LlmPostProcessingScope.ASSERTION_ELIGIBLE_TESTS;
+        Properties.TARGET_CLASS = null;
+
+        DefaultTestCase voidOnlyTest = new DefaultTestCase();
+        voidOnlyTest.addStatement(new UninterpretedStatement(
+                voidOnlyTest, void.class, "System.gc();", Collections.emptyMap(), null));
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        TestChromosome chromosome = suite.addTest(voidOnlyTest);
+        chromosome.setLastExecutionResult(new ExecutionResult(voidOnlyTest));
+
+        QueueCapturingModel model = new QueueCapturingModel();
+        LlmService service = createService(model, 5);
+        LlmPostProcessor phaseProcessor = processor(service);
+        LlmPostProcessingPhaseContext phaseContext = phaseProcessor.createPhaseContext();
+        int[] extractCalls = new int[1];
+        LlmTestPostProcessor testProcessor = new LlmTestPostProcessor(
+                service,
+                new NoOpCandidateRunner(),
+                new RecordingFallbackRunner(0),
+                new FinalScopeStabilityRunner(7),
+                new PostProcessingAssertionValidator(
+                        new FinalScopeStabilityRunner(7),
+                        new IntegerScopeAssertionEvaluationRunner()),
+                phaseContext,
+                testCase -> {
+                    extractCalls[0]++;
+                    return null;
+                });
+
+        LlmPostProcessor.TestProcessingResult result = testProcessor.process(
+                LlmPostProcessor.WorkItem.from(Collections.singletonList(chromosome), false).get(0),
+                MinimizationResult.disabled(suite),
+                LlmPostProcessor.ProcessingLimits.from(phaseContext.options().phaseBudget(), false),
+                0,
+                true);
+
+        assertEquals(1, result.get(PostProcessingCounter.SKIPPED_TESTS));
+        assertEquals(0, extractCalls[0]);
+        assertTrue(model.messages.isEmpty());
     }
 
     @Test

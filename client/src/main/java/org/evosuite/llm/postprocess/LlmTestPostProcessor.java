@@ -44,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Owns the request and validation workflow for one scheduled test.  The
@@ -60,7 +61,7 @@ final class LlmTestPostProcessor {
     private final LlmPostProcessor.StabilityExecutionRunner stabilityExecutionRunner;
     private final PostProcessingAssertionValidator assertionValidator;
     private final LlmPostProcessingPhaseContext phaseContext;
-    private final TestDocumentationExtractor documentationExtractor;
+    private final Function<TestCase, TestDocumentationExtractor.TestDocumentationResult> documentationExtractor;
 
     LlmTestPostProcessor(LlmService llmService,
                          LlmPostProcessor.AssertionCandidateRunner assertionCandidateRunner,
@@ -68,16 +69,33 @@ final class LlmTestPostProcessor {
                          LlmPostProcessor.StabilityExecutionRunner stabilityExecutionRunner,
                          PostProcessingAssertionValidator assertionValidator,
                          LlmPostProcessingPhaseContext phaseContext) {
+        this(llmService, assertionCandidateRunner, assertionFallbackRunner, stabilityExecutionRunner,
+                assertionValidator, phaseContext, createDocumentationExtractor(phaseContext));
+    }
+
+    LlmTestPostProcessor(LlmService llmService,
+                         LlmPostProcessor.AssertionCandidateRunner assertionCandidateRunner,
+                         LlmPostProcessor.AssertionFallbackRunner assertionFallbackRunner,
+                         LlmPostProcessor.StabilityExecutionRunner stabilityExecutionRunner,
+                         PostProcessingAssertionValidator assertionValidator,
+                         LlmPostProcessingPhaseContext phaseContext,
+                         Function<TestCase, TestDocumentationExtractor.TestDocumentationResult> documentationExtractor) {
         this.llmService = llmService;
         this.assertionCandidateRunner = assertionCandidateRunner;
         this.assertionFallbackRunner = assertionFallbackRunner;
         this.stabilityExecutionRunner = stabilityExecutionRunner;
         this.assertionValidator = assertionValidator;
         this.phaseContext = phaseContext;
-        this.documentationExtractor = phaseContext != null
-                && phaseContext.options().oracleMode() == Properties.OracleMode.INTENDED
-                ? new TestDocumentationExtractor(phaseContext.options())
-                : null;
+        this.documentationExtractor = documentationExtractor;
+    }
+
+    private static Function<TestCase, TestDocumentationExtractor.TestDocumentationResult>
+            createDocumentationExtractor(LlmPostProcessingPhaseContext phaseContext) {
+        if (phaseContext == null || phaseContext.options().oracleMode() != Properties.OracleMode.INTENDED) {
+            return null;
+        }
+        TestDocumentationExtractor extractor = new TestDocumentationExtractor(phaseContext.options());
+        return extractor::extract;
     }
 
     LlmPostProcessor.TestProcessingResult process(LlmPostProcessor.WorkItem workItem,
@@ -113,19 +131,21 @@ final class LlmTestPostProcessor {
                 validationTest = test;
                 contextExecutionResult = chromosome.getLastExecutionResult();
             }
-            TestDocumentationExtractor.TestDocumentationResult documentation =
-                    documentationExtractor == null ? null : documentationExtractor.extract(validationTest);
             OracleContext oracleContext = OracleContext.from(
                     validationTest, contextExecutionResult,
                     candidateCollection == null ? Collections.emptyList()
                             : candidateCollection.getAssertions(),
-                    documentation, options);
+                    null, options);
             assertionEligible = assertionEligible && hasAssertionOpportunity(oracleContext, options);
             if (Properties.LlmPostProcessingScope.ASSERTION_ELIGIBLE_TESTS
                     == options.phaseBudget().scope()
                     && !assertionEligible) {
                 result.set(PostProcessingCounter.SKIPPED_TESTS, 1);
                 return result;
+            }
+            if (documentationExtractor != null) {
+                oracleContext = oracleContext.withDocumentation(
+                        documentationExtractor.apply(validationTest));
             }
             boolean assertionsEnabledForTest = options.features().assertions() && assertionEligible;
             PromptResult prompt = PostProcessingPromptRenderer.build(oracleContext,
@@ -403,18 +423,20 @@ final class LlmTestPostProcessor {
     private ExecutionResult executionResultWithFinalScope(TestChromosome chromosome,
                                                           TestCase validationTest) {
         ExecutionResult cached = chromosome.getLastExecutionResult();
-        if (cached != null && cached.getFinalScope() != null) {
-            return cached;
+        ExecutionResult matchingCached = cached != null && cached.test == validationTest
+                ? cached : null;
+        if (matchingCached != null && matchingCached.getFinalScope() != null) {
+            return matchingCached;
         }
         if (stabilityExecutionRunner == null || validationTest == null) {
-            return cached;
+            return matchingCached;
         }
         try {
             return stabilityExecutionRunner.execute(validationTest);
         } catch (RuntimeException | AssertionError e) {
             logger.debug("Unified LLM post-processing could not refresh execution scope: {}",
                     e.getMessage());
-            return cached;
+            return matchingCached;
         }
     }
 

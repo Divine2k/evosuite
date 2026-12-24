@@ -28,6 +28,7 @@ import org.evosuite.testcase.DefaultTestCase;
 import org.evosuite.testcase.execution.ExecutionResult;
 import org.evosuite.testcase.execution.Scope;
 import org.evosuite.testcase.statements.ArrayStatement;
+import org.evosuite.testcase.statements.ConstructorStatement;
 import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.StringPrimitiveStatement;
 import org.evosuite.testcase.statements.UninterpretedStatement;
@@ -35,6 +36,7 @@ import org.evosuite.testcase.statements.numeric.DoublePrimitiveStatement;
 import org.evosuite.testcase.statements.numeric.FloatPrimitiveStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
 import org.evosuite.testcase.statements.numeric.LongPrimitiveStatement;
+import org.evosuite.utils.generic.GenericConstructor;
 import org.evosuite.utils.generic.GenericMethod;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +67,8 @@ class OracleContextTest {
     private int originalMaxCollectionElements;
     private String originalTargetClass;
     private Properties.LlmPostProcessingCallablePolicy originalCallablePolicy;
+    private Properties.OracleMode originalOracleMode;
+    private boolean originalIncludeRuntimeEvidence;
 
     @BeforeEach
     void saveProperties() {
@@ -76,6 +80,8 @@ class OracleContextTest {
         originalMaxCollectionElements = Properties.LLM_POSTPROCESSING_MAX_COLLECTION_ELEMENTS;
         originalTargetClass = Properties.TARGET_CLASS;
         originalCallablePolicy = Properties.LLM_POSTPROCESSING_CALLABLE_POLICY;
+        originalOracleMode = Properties.ORACLE_MODE;
+        originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
     }
 
     @AfterEach
@@ -88,6 +94,8 @@ class OracleContextTest {
         Properties.LLM_POSTPROCESSING_MAX_COLLECTION_ELEMENTS = originalMaxCollectionElements;
         Properties.TARGET_CLASS = originalTargetClass;
         Properties.LLM_POSTPROCESSING_CALLABLE_POLICY = originalCallablePolicy;
+        Properties.ORACLE_MODE = originalOracleMode;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
     }
 
     @Test
@@ -488,8 +496,122 @@ class OracleContextTest {
         assertFalse(bounded.contains("s1"));
     }
 
+    @Test
+    void captureDoesNotLeakRuntimeValuesIntoCallablesWhenRuntimeEvidenceDisabled() throws Exception {
+        boolean originalPure = Properties.PURE_INSPECTORS;
+        String originalPrefix = Properties.CLASS_PREFIX;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_CALLABLE_POLICY =
+                Properties.LlmPostProcessingCallablePolicy.INSPECTORS_ONLY;
+        Properties.PURE_INSPECTORS = false;
+        Properties.CLASS_PREFIX = InspectorCounter.class.getPackage().getName();
+        InspectorManager.resetSingleton();
+        try {
+            PostProcessingOptions options = PostProcessingOptions.fromProperties();
+
+            DefaultTestCase listTest = new DefaultTestCase();
+            MethodStatement rawListStmt = new MethodStatement(listTest,
+                    new GenericMethod(OracleContextTest.class.getDeclaredMethod("rawListValue"),
+                            OracleContextTest.class), null, Collections.emptyList());
+            listTest.addStatement(rawListStmt);
+            ExecutionResult listResult = new ExecutionResult(listTest);
+            Scope listScope = new Scope();
+            listScope.setObject(rawListStmt.getReturnValue(), new ArrayList<>(Collections.singletonList("x")));
+            listResult.setFinalScope(listScope);
+            OracleContext listContext = OracleContext.from(listTest, listResult,
+                    Collections.emptyList(), options);
+            String listCallables = PostProcessingPromptRenderer.callableMemberText(
+                    listContext, null, options);
+            assertTrue(listCallables.contains("get(I)Ljava/lang/Object;->java.lang.Object"), listCallables);
+            assertFalse(listCallables.contains("get(I)Ljava/lang/Object;->java.lang.String"), listCallables);
+
+            DefaultTestCase genericListTest = new DefaultTestCase();
+            MethodStatement genericListStmt = new MethodStatement(genericListTest,
+                    new GenericMethod(OracleContextTest.class.getDeclaredMethod("stringListValue"),
+                            OracleContextTest.class), null, Collections.emptyList());
+            genericListTest.addStatement(genericListStmt);
+            ExecutionResult genericListResult = new ExecutionResult(genericListTest);
+            Scope genericListScope = new Scope();
+            genericListScope.setObject(genericListStmt.getReturnValue(),
+                    new ArrayList<>(Collections.singletonList("x")));
+            genericListResult.setFinalScope(genericListScope);
+            OracleContext genericListContext = OracleContext.from(genericListTest, genericListResult,
+                    Collections.emptyList(), options);
+            String genericListCallables = PostProcessingPromptRenderer.callableMemberText(
+                    genericListContext, null, options);
+            assertTrue(genericListCallables.contains("owner=java.util.List"), genericListCallables);
+            assertTrue(genericListCallables.contains("get(I)Ljava/lang/Object;->java.lang.Object"),
+                    genericListCallables);
+            assertFalse(genericListCallables.contains("java.util.ArrayList"), genericListCallables);
+            assertFalse(genericListCallables.contains("get(I)Ljava/lang/Object;->java.lang.String"),
+                    genericListCallables);
+
+            DefaultTestCase nullInspectorTest = new DefaultTestCase();
+            UninterpretedStatement counterStmt = new UninterpretedStatement(nullInspectorTest,
+                    InspectorCounter.class, "return counter;", Collections.emptyMap(), "counter");
+            nullInspectorTest.addStatement(counterStmt);
+            ExecutionResult nullInspectorResult = new ExecutionResult(nullInspectorTest);
+            Scope nullInspectorScope = new Scope();
+            nullInspectorScope.setObject(counterStmt.getReturnValue(), null);
+            nullInspectorResult.setFinalScope(nullInspectorScope);
+            OracleContext nullInspectorContext = OracleContext.from(nullInspectorTest,
+                    nullInspectorResult, Collections.emptyList(), options);
+            String inspectorCallables = PostProcessingPromptRenderer.callableMemberText(
+                    nullInspectorContext, null, options);
+            assertTrue(inspectorCallables.contains("peek()I"), inspectorCallables);
+            assertTrue(inspectorCallables.contains("next()I"), inspectorCallables);
+        } finally {
+            Properties.PURE_INSPECTORS = originalPure;
+            Properties.CLASS_PREFIX = originalPrefix;
+            InspectorManager.resetSingleton();
+        }
+    }
+
+    @Test
+    void captureSkipsFinalScopeObservationsWhenRuntimeEvidenceDisabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+
+        DefaultTestCase test = new DefaultTestCase();
+        ConstructorStatement listCtor = new ConstructorStatement(
+                test,
+                new GenericConstructor(ArrayList.class.getConstructor(), ArrayList.class),
+                Collections.emptyList());
+        test.addStatement(listCtor);
+        IntPrimitiveStatement intStmt = new IntPrimitiveStatement(test, 7);
+        test.addStatement(intStmt);
+        ExecutionResult result = new ExecutionResult(test);
+        Scope scope = new Scope();
+        scope.setObject(listCtor.getReturnValue(), new ArrayList<>());
+        scope.setObject(intStmt.getReturnValue(), 7);
+        result.setFinalScope(scope);
+
+        OracleContext context = OracleContext.from(test, result, Collections.emptyList(), options);
+
+        assertEquals(1, context.getObservations().size());
+        assertEquals("v1", context.getObservations().get(0).getVariableId());
+        String raw = "{\"schemaVersion\":2,\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"IS_EMPTY\",\"actual\":\"v0\"}"
+                + "]}";
+        LlmPostProcessingParseResult parsed = LlmPostProcessingResponseParser.parse(
+                raw, context.toParseContext());
+        assertEquals(1, parsed.getResponse().getAssertions().size());
+        assertTrue(parsed.getDiagnostics().isEmpty(), parsed.getDiagnostics().toString());
+    }
+
     public static Number numberValue() {
         return BigDecimal.ZERO;
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static List rawListValue() {
+        return Collections.singletonList("x");
+    }
+
+    public static List<String> stringListValue() {
+        return Collections.singletonList("x");
     }
 
     private static List<String> candidateIds(OracleContext context) {

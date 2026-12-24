@@ -253,6 +253,43 @@ class LlmAssertionRepairerTest {
         assertTrue(repairPrompt.contains("Returns the documented status object."));
     }
 
+    @Test
+    void intendedModeSanitizesObservedExecutionDiagnosticWhenRuntimeEvidenceDisabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+
+        PostProcessingOptions noRuntimeOptions = PostProcessingOptions.fromProperties();
+        OracleContext noRuntimeContext = intendedRepairContext(noRuntimeOptions);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"NOT_NULL\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult parsed = LlmPostProcessingResponseParser.parse(
+                raw, noRuntimeContext.toParseContext());
+        List<LlmPostProcessingParseResult.Diagnostic> observedDiagnostics = Collections.singletonList(
+                new LlmPostProcessingParseResult.Diagnostic(
+                        LlmPostProcessingParseResult.DiagnosticCode.OBSERVED_EXECUTION,
+                        "assertions[a0]", "Assertion did not hold in the final scope"));
+        List<LlmAssertionRepairer.RejectedAssertion> rejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        parsed, new LlmPostProcessingResponse(), observedDiagnostics);
+
+        String noRuntimePrompt = LlmAssertionRepairer.buildRepairMessages(
+                noRuntimeContext, rejected, noRuntimeOptions).get(1).getContent();
+        assertFalse(noRuntimePrompt.contains("Assertion did not hold in the final scope"));
+        assertTrue(noRuntimePrompt.contains("assertions[a0]: Assertion could not be validated"));
+        assertTrue(noRuntimePrompt.contains("available documentation"));
+
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        PostProcessingOptions runtimeOptions = PostProcessingOptions.fromProperties();
+        OracleContext runtimeContext = intendedRepairContext(runtimeOptions);
+        String runtimePrompt = LlmAssertionRepairer.buildRepairMessages(
+                runtimeContext, rejected, runtimeOptions).get(1).getContent();
+        assertTrue(runtimePrompt.contains("Assertion did not hold in the final scope"));
+        assertTrue(runtimePrompt.contains("stable observation"));
+    }
+
     private static OracleContext intendedRepairContext(PostProcessingOptions options) throws Exception {
         DefaultTestCase test = new DefaultTestCase();
         MethodStatement statement = new MethodStatement(

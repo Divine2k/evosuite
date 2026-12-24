@@ -92,6 +92,29 @@ final class OracleContext {
         this.parseContext = buildParseContext(options);
     }
 
+    private OracleContext(LlmPostProcessingReferences references,
+                                           List<StatementContext> statements,
+                                           List<Observation> observations,
+                                           List<CallableMember> callableMembers,
+                                           List<ExceptionContext> exceptions,
+                                           List<CandidateFact> candidateFacts,
+                                           TestDocumentationExtractor.TestDocumentationResult documentation,
+                                           LlmPostProcessingResponseParser.ParseContext parseContext) {
+        this.references = references;
+        this.statements = statements;
+        this.observations = observations;
+        this.callableMembers = callableMembers;
+        this.exceptions = exceptions;
+        this.candidateFacts = candidateFacts;
+        this.documentation = documentation;
+        this.parseContext = parseContext;
+    }
+
+    OracleContext withDocumentation(TestDocumentationExtractor.TestDocumentationResult documentation) {
+        return new OracleContext(references, statements, observations, callableMembers, exceptions,
+                candidateFacts, documentation, parseContext);
+    }
+
     /** Production context capture using the phase's immutable options snapshot. */
     static OracleContext from(TestCase test, ExecutionResult executionResult,
                                                       List<Assertion> candidateAssertions,
@@ -123,6 +146,7 @@ final class OracleContext {
             }
         }
         Scope finalScope = executionResult == null ? null : executionResult.getFinalScope();
+        boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
         if (test != null) {
             for (int position = 0; position < test.size(); position++) {
                 Statement statement = test.getStatement(position);
@@ -143,13 +167,17 @@ final class OracleContext {
                 if (observation != null) {
                     observations.add(observation);
                 }
-                Observation finalScopeObservation = finalScopeObservation(
-                        statementId, variableId, statement, returnValue, finalScope, options);
-                if (finalScopeObservation != null
-                        && (variableId == null || !candidateCoveredVariableIds.contains(variableId))) {
-                    observations.add(finalScopeObservation);
+                if (includeRuntimeEvidence) {
+                    Observation finalScopeObservation = finalScopeObservation(
+                            statementId, variableId, statement, returnValue, finalScope, options);
+                    if (finalScopeObservation != null
+                            && (variableId == null || !candidateCoveredVariableIds.contains(variableId))) {
+                        observations.add(finalScopeObservation);
+                    }
                 }
-                Object runtimeValue = finalScopeValue(returnValue, finalScope);
+                Object runtimeValue = includeRuntimeEvidence
+                        ? finalScopeValue(returnValue, finalScope)
+                        : null;
                 callableMembers.addAll(callableMembers(
                         variableId, returnValue, declaredType, runtimeValue, advertisedTypes, options));
             }
@@ -804,7 +832,8 @@ final class OracleContext {
         if (options.assertionPolicy().callablePolicy() == Properties.LlmPostProcessingCallablePolicy.INSPECTORS_ONLY
                 || options.assertionPolicy().callablePolicy()
                         == Properties.LlmPostProcessingCallablePolicy.PURE_BOUNDED) {
-            addInspectorMembers(members, variableId, declaredClass, runtimeValue);
+            addInspectorMembers(members, variableId, declaredClass, runtimeValue,
+                    options.evidencePolicy().includeRuntimeEvidence());
         }
         if (options.assertionPolicy().callablePolicy() == Properties.LlmPostProcessingCallablePolicy.PURE_BOUNDED
                 && declaredClass != null) {
@@ -856,21 +885,33 @@ final class OracleContext {
                 return matchingRuntimeType;
             }
         }
-        try {
-            ClassLoader loader = org.evosuite.TestGenerationContext.getInstance().getClassLoaderForSUT();
-            return Class.forName(typeName, false, loader);
-        } catch (Throwable ignored) {
-            // Fall back to EvoSuite's own loader for JDK and harness types.
+        Class<?> loaded = loadClassByName(typeName);
+        if (loaded != null) {
+            return loaded;
+        }
+        if (runtimeValue == null) {
+            String rawTypeName = ExprType.canonicalRawName(typeName);
+            if (rawTypeName != null && !rawTypeName.equals(typeName)) {
+                return loadClassByName(rawTypeName);
+            }
+            return null;
+        }
+        return runtimeValue.getClass();
+    }
+
+    private static Class<?> loadClassByName(String className) {
+        if (className == null || className.trim().isEmpty()) {
+            return null;
         }
         try {
-            return Class.forName(typeName);
+            ClassLoader loader = org.evosuite.TestGenerationContext.getInstance().getClassLoaderForSUT();
+            return Class.forName(className, false, loader);
         } catch (Throwable ignored) {
-            // Some legacy/uninterpreted statements retain only a runtime-resolved
-            // local type name (notably package-private JDK collection classes).
-            // Method/constructor/field statements are handled above with their
-            // recoverable compile-time declaration, so this fallback is limited
-            // to cases where no declared class can be resolved at all.
-            return runtimeValue == null ? null : runtimeValue.getClass();
+        }
+        try {
+            return Class.forName(className);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -1035,8 +1076,9 @@ final class OracleContext {
     }
 
     private static void addInspectorMembers(List<CallableMember> members, String variableId,
-                                            Class<?> declaredClass, Object runtimeValue) {
-        if (declaredClass == null || runtimeValue == null) {
+                                            Class<?> declaredClass, Object runtimeValue,
+                                            boolean includeRuntimeEvidence) {
+        if (declaredClass == null || (includeRuntimeEvidence && runtimeValue == null)) {
             return;
         }
         if (declaredClass.isArray()) {

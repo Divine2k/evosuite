@@ -186,7 +186,7 @@ final class LlmAssertionRepairer {
         for (RejectedAssertion candidate : candidates) {
             builder.append("- ").append(candidate.getAssertionId()).append(": ");
             builder.append(candidate.getRawJson()).append('\n');
-            for (String diagnostic : candidate.getDiagnostics()) {
+            for (String diagnostic : candidate.getDiagnostics(includeRuntimeEvidence)) {
                 builder.append("  diagnostic: ").append(diagnostic).append('\n');
             }
             for (String correction : candidate.getCorrections(includeRuntimeEvidence)) {
@@ -251,6 +251,7 @@ final class LlmAssertionRepairer {
         private final String rawJson;
         private final List<String> diagnostics = new ArrayList<>();
         private final List<LlmPostProcessingParseResult.Diagnostic> rawDiagnostics = new ArrayList<>();
+        private final List<DiagnosticEntry> diagnosticEntries = new ArrayList<>();
         private final Set<String> corrections = new LinkedHashSet<>();
         private final Set<String> relevantVariableIds = new LinkedHashSet<>();
         private boolean nonRepairable;
@@ -271,6 +272,26 @@ final class LlmAssertionRepairer {
 
         List<String> getDiagnostics() {
             return Collections.unmodifiableList(diagnostics);
+        }
+
+        List<String> getDiagnostics(boolean includeRuntimeEvidence) {
+            if (includeRuntimeEvidence) {
+                return Collections.unmodifiableList(diagnostics);
+            }
+            List<String> result = new ArrayList<>();
+            for (DiagnosticEntry entry : diagnosticEntries) {
+                if (entry.diagnostic != null
+                        && entry.diagnostic.getCode()
+                                == LlmPostProcessingParseResult.DiagnosticCode.OBSERVED_EXECUTION) {
+                    String path = entry.diagnostic.getPath();
+                    result.add(path == null || path.isEmpty()
+                            ? "Assertion could not be validated"
+                            : path + ": Assertion could not be validated");
+                } else {
+                    result.add(entry.message);
+                }
+            }
+            return Collections.unmodifiableList(result);
         }
 
         Set<String> getCorrections() {
@@ -295,6 +316,7 @@ final class LlmAssertionRepairer {
         void addDiagnostic(String diagnostic) {
             if (diagnostic != null && !diagnostic.trim().isEmpty()) {
                 diagnostics.add(diagnostic);
+                diagnosticEntries.add(new DiagnosticEntry(null, diagnostic));
                 collectVariableIds(diagnostic, relevantVariableIds);
             }
         }
@@ -304,7 +326,10 @@ final class LlmAssertionRepairer {
                 return;
             }
             rawDiagnostics.add(diagnostic);
-            addDiagnostic(diagnostic.getPath() + ": " + diagnostic.getMessage());
+            String formatted = diagnostic.getPath() + ": " + diagnostic.getMessage();
+            diagnostics.add(formatted);
+            diagnosticEntries.add(new DiagnosticEntry(diagnostic, formatted));
+            collectVariableIds(formatted, relevantVariableIds);
             corrections.add(correctionTemplate(diagnostic, true));
         }
 
@@ -314,6 +339,16 @@ final class LlmAssertionRepairer {
 
         boolean isRepairable() {
             return !nonRepairable && !diagnostics.isEmpty();
+        }
+    }
+
+    private static final class DiagnosticEntry {
+        private final LlmPostProcessingParseResult.Diagnostic diagnostic;
+        private final String message;
+
+        private DiagnosticEntry(LlmPostProcessingParseResult.Diagnostic diagnostic, String message) {
+            this.diagnostic = diagnostic;
+            this.message = message;
         }
     }
 
