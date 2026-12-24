@@ -19,6 +19,7 @@
  */
 package org.evosuite.llm.postprocess;
 
+import org.evosuite.Properties;
 import org.evosuite.llm.LlmMessage;
 import org.evosuite.llm.prompt.SystemPromptProvider;
 
@@ -141,6 +142,8 @@ final class LlmAssertionRepairer {
         if (options == null) {
             throw new IllegalArgumentException("Production repair rendering requires options");
         }
+        boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
+        boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
         StringBuilder builder = new StringBuilder();
         builder.append("Repair only the rejected assertion proposals below.\n");
         builder.append("Return JSON only, either an assertions array or ");
@@ -154,11 +157,20 @@ final class LlmAssertionRepairer {
         builder.append("- Use only stable variable IDs and callable members listed below.\n");
         builder.append("- Return [] if no correction is justified.\n\n");
         builder.append("Rejected assertions:\n");
-        appendRejectedAssertions(builder, candidates);
+        appendRejectedAssertions(builder, candidates, includeRuntimeEvidence);
         Set<String> relevantVariableIds = relevantVariableIds(candidates);
-        builder.append("\nObservations:\n");
-        builder.append(PostProcessingPromptRenderer.observationText(
-                context, relevantVariableIds, options));
+        if (includeRuntimeEvidence) {
+            builder.append("\nObservations:\n");
+            builder.append(PostProcessingPromptRenderer.observationText(
+                    context, relevantVariableIds, options));
+        } else {
+            builder.append("\nGenerated test statements:\n");
+            builder.append(PostProcessingPromptRenderer.annotatedText(context, options));
+        }
+        if (intendedMode) {
+            builder.append("\nDocumentation:\n");
+            builder.append(PostProcessingPromptRenderer.documentationText(context, options));
+        }
         builder.append("\nCallable members:\n");
         builder.append(PostProcessingPromptRenderer.callableMemberText(
                 context, relevantVariableIds, options));
@@ -169,14 +181,15 @@ final class LlmAssertionRepairer {
     }
 
     private static void appendRejectedAssertions(StringBuilder builder,
-                                                 List<RejectedAssertion> candidates) {
+                                                 List<RejectedAssertion> candidates,
+                                                 boolean includeRuntimeEvidence) {
         for (RejectedAssertion candidate : candidates) {
             builder.append("- ").append(candidate.getAssertionId()).append(": ");
             builder.append(candidate.getRawJson()).append('\n');
             for (String diagnostic : candidate.getDiagnostics()) {
                 builder.append("  diagnostic: ").append(diagnostic).append('\n');
             }
-            for (String correction : candidate.getCorrections()) {
+            for (String correction : candidate.getCorrections(includeRuntimeEvidence)) {
                 builder.append("  correction: ").append(correction).append('\n');
             }
         }
@@ -237,6 +250,7 @@ final class LlmAssertionRepairer {
         private final String assertionId;
         private final String rawJson;
         private final List<String> diagnostics = new ArrayList<>();
+        private final List<LlmPostProcessingParseResult.Diagnostic> rawDiagnostics = new ArrayList<>();
         private final Set<String> corrections = new LinkedHashSet<>();
         private final Set<String> relevantVariableIds = new LinkedHashSet<>();
         private boolean nonRepairable;
@@ -263,6 +277,17 @@ final class LlmAssertionRepairer {
             return Collections.unmodifiableSet(corrections);
         }
 
+        Set<String> getCorrections(boolean includeRuntimeEvidence) {
+            if (includeRuntimeEvidence) {
+                return Collections.unmodifiableSet(corrections);
+            }
+            Set<String> result = new LinkedHashSet<>();
+            for (LlmPostProcessingParseResult.Diagnostic diagnostic : rawDiagnostics) {
+                result.add(correctionTemplate(diagnostic, false));
+            }
+            return Collections.unmodifiableSet(result);
+        }
+
         Set<String> getRelevantVariableIds() {
             return Collections.unmodifiableSet(relevantVariableIds);
         }
@@ -278,8 +303,9 @@ final class LlmAssertionRepairer {
             if (diagnostic == null) {
                 return;
             }
+            rawDiagnostics.add(diagnostic);
             addDiagnostic(diagnostic.getPath() + ": " + diagnostic.getMessage());
-            corrections.add(correctionTemplate(diagnostic));
+            corrections.add(correctionTemplate(diagnostic, true));
         }
 
         void markNonRepairable() {
@@ -301,7 +327,8 @@ final class LlmAssertionRepairer {
         }
     }
 
-    private static String correctionTemplate(LlmPostProcessingParseResult.Diagnostic diagnostic) {
+    private static String correctionTemplate(LlmPostProcessingParseResult.Diagnostic diagnostic,
+                                             boolean includeRuntimeEvidence) {
         String message = diagnostic.getMessage() == null ? "" : diagnostic.getMessage().toLowerCase();
         String path = diagnostic.getPath() == null ? "" : diagnostic.getPath();
         switch (diagnostic.getCode()) {
@@ -311,13 +338,19 @@ final class LlmAssertionRepairer {
                 return "Rewrite only the expression named by the compiler diagnostic using listed variables "
                         + "and exact Java types.";
             case OBSERVED_EXECUTION:
-                return "Correct the expected value from the stable observation, or return no repair if the "
-                        + "observation does not justify it.";
+                return includeRuntimeEvidence
+                        ? "Correct the expected value from the stable observation, or return no repair if the "
+                                + "observation does not justify it."
+                        : "Correct the expected value from the available documentation, or return no repair if it "
+                                + "is not justified.";
             case INVALID_FIELD:
                 if (message.contains("type") || message.contains("compatible") || message.contains("numeric")
                         || message.contains("boolean") || message.contains("reference")) {
-                    return "Replace the named operand with an expression of the exact required type shown in "
-                            + "observations.";
+                    return includeRuntimeEvidence
+                            ? "Replace the named operand with an expression of the exact required type shown in "
+                                    + "observations."
+                            : "Replace the named operand with an expression of the exact required type shown in "
+                                    + "the test statements.";
                 }
                 if (message.contains("delta")) {
                     return "Use a non-negative numeric delta only for floating-point equality; otherwise omit delta.";

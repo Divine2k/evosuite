@@ -19,6 +19,7 @@
  */
 package org.evosuite.llm.postprocess;
 
+import org.evosuite.Properties;
 import org.evosuite.llm.LlmMessage;
 import org.evosuite.llm.prompt.PromptResult;
 import org.evosuite.llm.prompt.SystemPromptProvider;
@@ -74,7 +75,7 @@ final class PostProcessingPromptRenderer {
                 comments, sectionBreaks);
         builder.append("\n\n");
         if (assertionsEnabled) {
-            appendAssertionExamples(builder, context);
+            appendAssertionExamples(builder, context, options);
             builder.append("\n\n");
         }
         builder.append("Rules:\n");
@@ -122,20 +123,38 @@ final class PostProcessingPromptRenderer {
             builder.append("- Assertions are disabled for this test; omit the assertions field.\n");
         }
         builder.append("- Omit fields you do not want to change; empty arrays/objects are allowed.\n\n");
+        boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
+        boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
         builder.append("Generated test statements:\n");
-        builder.append(annotatedText(context));
-        builder.append("\nExceptions:\n");
-        builder.append(exceptionText(context));
-        builder.append("\nEvoSuite-observed candidate facts:\n");
-        builder.append(candidateFactText(context, true, options));
-        builder.append("\nObservations:\n");
-        builder.append(observationText(context, null, options));
+        builder.append(annotatedText(context, options));
+        if (includeRuntimeEvidence) {
+            builder.append("\nExceptions:\n");
+            builder.append(exceptionText(context));
+            builder.append("\nEvoSuite-observed candidate facts:\n");
+            builder.append(candidateFactText(context, true, options));
+            builder.append("\nObservations:\n");
+            builder.append(observationText(context, null, options));
+        }
+        if (intendedMode) {
+            builder.append("\nDocumentation:\n");
+            builder.append(documentationText(context, options));
+        }
         builder.append("\nCallable members:\n");
         builder.append(callableMemberText(context, null, options));
         return builder.toString();
     }
 
     static String annotatedText(OracleContext context) {
+        return annotatedText(context, true);
+    }
+
+    static String annotatedText(OracleContext context, PostProcessingOptions options) {
+        boolean includeRuntimeType = options == null
+                || options.evidencePolicy().includeRuntimeEvidence();
+        return annotatedText(context, includeRuntimeType);
+    }
+
+    private static String annotatedText(OracleContext context, boolean includeRuntimeType) {
         StringBuilder builder = new StringBuilder();
         for (OracleContext.StatementContext statement : context.getStatements()) {
             builder.append(statement.getStatementId());
@@ -145,7 +164,8 @@ final class PostProcessingPromptRenderer {
             if (statement.getDeclaredType() != null) {
                 builder.append(" : ").append(statement.getDeclaredType());
             }
-            if (statement.getRuntimeType() != null
+            if (includeRuntimeType
+                    && statement.getRuntimeType() != null
                     && !statement.getRuntimeType().equals(statement.getDeclaredType())) {
                 builder.append(" runtime=").append(statement.getRuntimeType());
             }
@@ -155,6 +175,117 @@ final class PostProcessingPromptRenderer {
             }
         }
         return builder.toString();
+    }
+
+    static String documentationText(OracleContext context, PostProcessingOptions options) {
+        if (context == null || context.getDocumentation() == null) {
+            return "none\n";
+        }
+        TestDocumentationExtractor.TestDocumentationResult documentation = context.getDocumentation();
+        PostProcessingOptions.EvidencePolicy policy = options == null ? null : options.evidencePolicy();
+        boolean includeClassJavadoc = policy == null || policy.includeClassJavadoc();
+        StringBuilder builder = new StringBuilder();
+        Set<String> emittedClassDocs = new LinkedHashSet<>();
+
+        if (includeClassJavadoc && documentation.cutClassJavadoc().isPresent()) {
+            String targetClass = nullToEmpty(documentation.targetClass()).trim();
+            if (!targetClass.isEmpty()) {
+                builder.append("Class ").append(targetClass).append(":\n");
+                emittedClassDocs.add(targetClass);
+            } else {
+                builder.append("Class:\n");
+            }
+            appendIndentedBlock(builder, "classJavadoc", documentation.cutClassJavadoc().get());
+        }
+
+        for (TestDocumentationExtractor.StatementDocumentation entry : documentation.entries()) {
+            JavaSourceDocumentationExtractor.MemberDocumentation docs = policy == null
+                    ? entry.documentation()
+                    : entry.documentation().filtered(policy);
+            builder.append(entry.statementId());
+            if (!entry.declaringClassName().isEmpty()) {
+                builder.append(" [").append(entry.declaringClassName()).append(']');
+            }
+            if (!entry.memberSignature().isEmpty()) {
+                builder.append(' ').append(entry.memberSignature());
+            }
+            builder.append('\n');
+
+            boolean emittedClassForEntry = false;
+            if (docs.classJavadoc().isPresent()) {
+                String classKey = entry.declaringClassName();
+                if (classKey.isEmpty() || emittedClassDocs.add(classKey)) {
+                    appendIndentedBlock(builder, "classJavadoc", docs.classJavadoc().get());
+                    emittedClassForEntry = true;
+                }
+            }
+            if (docs.memberJavadoc().isPresent()) {
+                appendIndentedBlock(builder, "memberJavadoc", docs.memberJavadoc().get());
+            }
+            if (!docs.attachedComments().isEmpty()) {
+                appendIndentedList(builder, "attachedComments", docs.attachedComments());
+            }
+            if (!docs.bodyComments().isEmpty()) {
+                appendIndentedList(builder, "bodyComments", docs.bodyComments());
+            }
+            if (!docs.hasAnyDocumentation()) {
+                builder.append("  documentation: none");
+                if (entry.reasonCode() != null) {
+                    builder.append(" (reason=").append(entry.reasonCode().name()).append(')');
+                }
+                builder.append('\n');
+            } else if (!docs.hasMemberDocumentation() && !emittedClassForEntry) {
+                builder.append("  memberDocumentation: none");
+                if (!entry.declaringClassName().isEmpty()) {
+                    builder.append(" (see classJavadoc for ").append(entry.declaringClassName()).append(')');
+                }
+                builder.append('\n');
+            }
+        }
+        return builder.length() == 0 ? "none\n" : builder.toString();
+    }
+
+    private static void appendIndentedBlock(StringBuilder builder, String label, String text) {
+        if (text == null) {
+            return;
+        }
+        String normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim();
+        if (normalized.isEmpty()) {
+            return;
+        }
+        if (normalized.indexOf('\n') < 0) {
+            builder.append("  ").append(label).append(": ").append(normalized).append('\n');
+            return;
+        }
+        builder.append("  ").append(label).append(":\n");
+        String[] lines = normalized.split("\n", -1);
+        for (String line : lines) {
+            builder.append("    ").append(line).append('\n');
+        }
+    }
+
+    private static void appendIndentedList(StringBuilder builder, String label, List<String> items) {
+        List<String> normalizedItems = new ArrayList<>();
+        for (String item : items) {
+            if (item == null) {
+                continue;
+            }
+            String normalized = item.replace("\r\n", "\n").replace('\r', '\n').trim();
+            if (!normalized.isEmpty()) {
+                normalizedItems.add(normalized);
+            }
+        }
+        if (normalizedItems.isEmpty()) {
+            return;
+        }
+        builder.append("  ").append(label).append(":\n");
+        for (String item : normalizedItems) {
+            String[] lines = item.split("\n", -1);
+            builder.append("    - ").append(lines[0]).append('\n');
+            for (int i = 1; i < lines.length; i++) {
+                builder.append("      ").append(lines[i]).append('\n');
+            }
+        }
     }
 
     static String observationText(OracleContext context,
@@ -322,17 +453,20 @@ final class PostProcessingPromptRenderer {
     }
 
     private static void appendAssertionExamples(StringBuilder builder,
-                                                OracleContext context) {
+                                                OracleContext context,
+                                                PostProcessingOptions options) {
         builder.append("Assertion object forms:\n");
         builder.append("- TRUE/FALSE/NULL/NOT_NULL: assertionId, kind, actual; never expected.\n");
         builder.append("- EQUALS/NOT_EQUALS/SAME/NOT_SAME and comparisons: assertionId, kind, expected, actual.\n");
         builder.append("- Floating EQUALS/NOT_EQUALS additionally accepts delta; scalar JSON values are normalized to "
                 + "expression strings.\n");
-        for (OracleContext.CandidateFact fact : context.getCandidateFacts()) {
-            if (fact.getCandidateId() != null) {
-                builder.append("- Context-valid candidate selection: {\"assertionId\":\"a0\",\"candidateId\":\"")
-                        .append(fact.getCandidateId()).append("\"}\n");
-                break;
+        if (options.evidencePolicy().includeRuntimeEvidence()) {
+            for (OracleContext.CandidateFact fact : context.getCandidateFacts()) {
+                if (fact.getCandidateId() != null) {
+                    builder.append("- Context-valid candidate selection: {\"assertionId\":\"a0\",\"candidateId\":\"")
+                            .append(fact.getCandidateId()).append("\"}\n");
+                    break;
+                }
             }
         }
     }

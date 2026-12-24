@@ -21,8 +21,20 @@ package org.evosuite.llm.postprocess;
 
 import org.evosuite.Properties;
 import org.evosuite.llm.LlmMessage;
+import org.evosuite.llm.postprocess.JavaSourceDocumentationExtractor.MemberDocumentation;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.DocumentationCoverageOutcome;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.ExtractionReasonCode;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.MemberKind;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.StatementDocumentation;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.TestDocumentationResult;
 import org.evosuite.testcase.DefaultTestCase;
+import org.evosuite.testcase.execution.ExecutionResult;
+import org.evosuite.testcase.execution.Scope;
+import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
+import org.evosuite.utils.generic.GenericMethod;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -35,6 +47,30 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LlmAssertionRepairerTest {
+
+    private Properties.OracleMode originalOracleMode;
+    private boolean originalIncludeClassJavadoc;
+    private boolean originalIncludeMethodJavadoc;
+    private boolean originalIncludeMethodComments;
+    private boolean originalIncludeRuntimeEvidence;
+
+    @BeforeEach
+    void saveProperties() {
+        originalOracleMode = Properties.ORACLE_MODE;
+        originalIncludeClassJavadoc = Properties.INCLUDE_CLASS_JAVADOC;
+        originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
+        originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
+        originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+    }
+
+    @AfterEach
+    void restoreProperties() {
+        Properties.ORACLE_MODE = originalOracleMode;
+        Properties.INCLUDE_CLASS_JAVADOC = originalIncludeClassJavadoc;
+        Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
+        Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+    }
 
     @Test
     void stabilityFailuresAreNotRepairableAndObservedFailuresKeepExactDiagnostic() {
@@ -158,11 +194,112 @@ class LlmAssertionRepairerTest {
                 parsed, new LlmPostProcessingResponse(), diagnostics).isEmpty());
     }
 
+    @Test
+    void intendedModeRepairPromptOmitsObservationsAndIncludesDocumentationByDefault() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext promptContext = intendedRepairContext(options);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"TRUE\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult parsed = LlmPostProcessingResponseParser.parse(
+                raw, promptContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> rejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(parsed,
+                        new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String repairPrompt = LlmAssertionRepairer.buildRepairMessages(promptContext, rejected, options)
+                .get(1).getContent();
+
+        assertFalse(repairPrompt.contains("\nObservations:\n"));
+        assertFalse(repairPrompt.contains("shown in observations"));
+        assertFalse(repairPrompt.contains("runtime=java.lang.String"));
+        assertTrue(repairPrompt.contains("exact required type"));
+        assertTrue(repairPrompt.contains("Generated test statements:\n"));
+        assertTrue(repairPrompt.contains("s0 v0 : java.lang.Object |"), repairPrompt);
+        assertTrue(repairPrompt.contains("Documentation:\n"));
+        assertTrue(repairPrompt.contains("Returns the documented status object."));
+        assertTrue(repairPrompt.contains("Callable members:\n"));
+    }
+
+    @Test
+    void intendedModeRepairPromptIncludesObservationsWhenRuntimeEvidenceEnabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext promptContext = intendedRepairContext(options);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"TRUE\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult parsed = LlmPostProcessingResponseParser.parse(
+                raw, promptContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> rejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(parsed,
+                        new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String repairPrompt = LlmAssertionRepairer.buildRepairMessages(promptContext, rejected, options)
+                .get(1).getContent();
+
+        assertTrue(repairPrompt.contains("\nObservations:\n"));
+        assertTrue(repairPrompt.contains("shown in observations"));
+        assertTrue(repairPrompt.contains("Documentation:\n"));
+        assertTrue(repairPrompt.contains("Returns the documented status object."));
+    }
+
+    private static OracleContext intendedRepairContext(PostProcessingOptions options) throws Exception {
+        DefaultTestCase test = new DefaultTestCase();
+        MethodStatement statement = new MethodStatement(
+                test,
+                new GenericMethod(
+                        RepairRuntimeTypeFixture.class.getMethod("status"),
+                        RepairRuntimeTypeFixture.class),
+                null,
+                Collections.emptyList());
+        test.addStatement(statement);
+        ExecutionResult result = new ExecutionResult(test);
+        Scope scope = new Scope();
+        scope.setObject(statement.getReturnValue(), "buggy");
+        result.setFinalScope(scope);
+
+        StatementDocumentation entry = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Service",
+                MemberKind.METHOD,
+                "Service.status()->Object",
+                ExtractionReasonCode.DOCUMENTED,
+                new MemberDocumentation(null, "Returns the documented status object.",
+                        Collections.emptyList(), Collections.emptyList()),
+                null,
+                "");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Service",
+                null,
+                ExtractionReasonCode.NO_DOCUMENTATION,
+                "",
+                Collections.singletonList(entry),
+                DocumentationCoverageOutcome.FULL_DOCUMENTATION);
+        return OracleContext.from(test, result, Collections.emptyList(), documentation, options);
+    }
+
     private static LlmPostProcessingResponseParser.ParseContext booleanContext() {
         java.util.Map<String, String> types = new java.util.LinkedHashMap<>();
         types.put("v0", "boolean");
         return PostProcessingTestContexts.context(
                 new HashSet<>(Arrays.asList("s0")), new HashSet<>(Arrays.asList("v0")),
                 Collections.emptySet(), Collections.emptySet(), Collections.emptySet(), types);
+    }
+
+    public static final class RepairRuntimeTypeFixture {
+        public static Object status() {
+            return "buggy";
+        }
     }
 }

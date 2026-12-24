@@ -60,6 +60,7 @@ final class LlmTestPostProcessor {
     private final LlmPostProcessor.StabilityExecutionRunner stabilityExecutionRunner;
     private final PostProcessingAssertionValidator assertionValidator;
     private final LlmPostProcessingPhaseContext phaseContext;
+    private final TestDocumentationExtractor documentationExtractor;
 
     LlmTestPostProcessor(LlmService llmService,
                          LlmPostProcessor.AssertionCandidateRunner assertionCandidateRunner,
@@ -73,6 +74,10 @@ final class LlmTestPostProcessor {
         this.stabilityExecutionRunner = stabilityExecutionRunner;
         this.assertionValidator = assertionValidator;
         this.phaseContext = phaseContext;
+        this.documentationExtractor = phaseContext != null
+                && phaseContext.options().oracleMode() == Properties.OracleMode.INTENDED
+                ? new TestDocumentationExtractor(phaseContext.options())
+                : null;
     }
 
     LlmPostProcessor.TestProcessingResult process(LlmPostProcessor.WorkItem workItem,
@@ -108,10 +113,13 @@ final class LlmTestPostProcessor {
                 validationTest = test;
                 contextExecutionResult = chromosome.getLastExecutionResult();
             }
+            TestDocumentationExtractor.TestDocumentationResult documentation =
+                    documentationExtractor == null ? null : documentationExtractor.extract(validationTest);
             OracleContext oracleContext = OracleContext.from(
                     validationTest, contextExecutionResult,
                     candidateCollection == null ? Collections.emptyList()
-                            : candidateCollection.getAssertions(), options);
+                            : candidateCollection.getAssertions(),
+                    documentation, options);
             assertionEligible = assertionEligible && hasAssertionOpportunity(oracleContext, options);
             if (Properties.LlmPostProcessingScope.ASSERTION_ELIGIBLE_TESTS
                     == options.phaseBudget().scope()

@@ -71,6 +71,7 @@ final class OracleContext {
     private final List<CallableMember> callableMembers;
     private final List<ExceptionContext> exceptions;
     private final List<CandidateFact> candidateFacts;
+    private final TestDocumentationExtractor.TestDocumentationResult documentation;
     private final LlmPostProcessingResponseParser.ParseContext parseContext;
 
     private OracleContext(LlmPostProcessingReferences references,
@@ -79,6 +80,7 @@ final class OracleContext {
                                            List<CallableMember> callableMembers,
                                            List<ExceptionContext> exceptions,
                                            List<CandidateFact> candidateFacts,
+                                           TestDocumentationExtractor.TestDocumentationResult documentation,
                                            PostProcessingOptions options) {
         this.references = references;
         this.statements = Collections.unmodifiableList(new ArrayList<>(statements));
@@ -86,6 +88,7 @@ final class OracleContext {
         this.callableMembers = Collections.unmodifiableList(new ArrayList<>(callableMembers));
         this.exceptions = Collections.unmodifiableList(new ArrayList<>(exceptions));
         this.candidateFacts = Collections.unmodifiableList(new ArrayList<>(candidateFacts));
+        this.documentation = documentation;
         this.parseContext = buildParseContext(options);
     }
 
@@ -93,6 +96,13 @@ final class OracleContext {
     static OracleContext from(TestCase test, ExecutionResult executionResult,
                                                       List<Assertion> candidateAssertions,
                                                       PostProcessingOptions options) {
+        return from(test, executionResult, candidateAssertions, null, options);
+    }
+
+    static OracleContext from(TestCase test, ExecutionResult executionResult,
+                              List<Assertion> candidateAssertions,
+                              TestDocumentationExtractor.TestDocumentationResult documentation,
+                              PostProcessingOptions options) {
         if (options == null) {
             throw new IllegalArgumentException("Oracle context requires options");
         }
@@ -145,7 +155,7 @@ final class OracleContext {
             }
         }
         return new OracleContext(references, statements, observations, callableMembers, exceptions,
-                candidateFacts, options);
+                candidateFacts, documentation, options);
     }
 
     public LlmPostProcessingReferences getReferences() {
@@ -170,6 +180,10 @@ final class OracleContext {
 
     public List<CandidateFact> getCandidateFacts() {
         return candidateFacts;
+    }
+
+    public TestDocumentationExtractor.TestDocumentationResult getDocumentation() {
+        return documentation;
     }
 
     static boolean isCandidateSelectable(CandidateFact fact) {

@@ -20,9 +20,20 @@
 package org.evosuite.llm.postprocess;
 
 import org.evosuite.Properties;
+import org.evosuite.assertion.NullAssertion;
+import org.evosuite.llm.postprocess.JavaSourceDocumentationExtractor.MemberDocumentation;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.DocumentationCoverageOutcome;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.ExtractionReasonCode;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.MemberKind;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.StatementDocumentation;
+import org.evosuite.llm.postprocess.TestDocumentationExtractor.TestDocumentationResult;
 import org.evosuite.llm.prompt.PromptResult;
 import org.evosuite.testcase.DefaultTestCase;
+import org.evosuite.testcase.execution.ExecutionResult;
+import org.evosuite.testcase.execution.Scope;
+import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
+import org.evosuite.utils.generic.GenericMethod;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,6 +41,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -43,6 +55,12 @@ class PostProcessingPromptRendererTest {
     private boolean originalVariableNames;
     private boolean originalComments;
     private boolean originalSectionBreaks;
+    private Properties.OracleMode originalOracleMode;
+    private boolean originalIncludeClassJavadoc;
+    private boolean originalIncludeMethodJavadoc;
+    private boolean originalIncludeMethodComments;
+    private boolean originalIncludeRuntimeEvidence;
+    private String originalTargetClass;
 
     @BeforeEach
     void saveProperties() {
@@ -51,6 +69,12 @@ class PostProcessingPromptRendererTest {
         originalVariableNames = Properties.LLM_POSTPROCESSING_VARIABLE_NAMES;
         originalComments = Properties.LLM_POSTPROCESSING_COMMENTS;
         originalSectionBreaks = Properties.LLM_POSTPROCESSING_SECTION_BREAKS;
+        originalOracleMode = Properties.ORACLE_MODE;
+        originalIncludeClassJavadoc = Properties.INCLUDE_CLASS_JAVADOC;
+        originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
+        originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
+        originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+        originalTargetClass = Properties.TARGET_CLASS;
     }
 
     @AfterEach
@@ -60,6 +84,12 @@ class PostProcessingPromptRendererTest {
         Properties.LLM_POSTPROCESSING_VARIABLE_NAMES = originalVariableNames;
         Properties.LLM_POSTPROCESSING_COMMENTS = originalComments;
         Properties.LLM_POSTPROCESSING_SECTION_BREAKS = originalSectionBreaks;
+        Properties.ORACLE_MODE = originalOracleMode;
+        Properties.INCLUDE_CLASS_JAVADOC = originalIncludeClassJavadoc;
+        Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
+        Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+        Properties.TARGET_CLASS = originalTargetClass;
     }
 
     @Test
@@ -195,6 +225,158 @@ class PostProcessingPromptRendererTest {
                 sha256(prompt));
     }
 
+    @Test
+    void intendedMode_omitsRuntimeEvidenceAndIncludesDocumentationByDefault() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+
+        String userPrompt = PostProcessingPromptRenderer.build(context, true, options)
+                .getMessages().get(1).getContent();
+
+        assertTrue(userPrompt.contains("Generated test statements:\n"));
+        assertTrue(userPrompt.contains("s0 v0 : java.lang.Object |"), userPrompt);
+        assertFalse(userPrompt.contains("runtime=java.lang.String"));
+        assertFalse(userPrompt.contains("Exceptions:\n"));
+        assertFalse(userPrompt.contains("EvoSuite-observed candidate facts:\n"));
+        assertFalse(userPrompt.contains("Observations:\n"));
+        assertFalse(userPrompt.contains("Context-valid candidate selection:"));
+        assertTrue(userPrompt.contains("Documentation:\n"));
+        assertTrue(userPrompt.contains("Class org.example.Calculator:"));
+        assertTrue(userPrompt.contains("classJavadoc: Performs arithmetic operations."));
+        assertTrue(userPrompt.contains("s0 [org.example.Calculator] Calculator.compute(int)->Object"));
+        assertTrue(userPrompt.contains("memberJavadoc: Computes the documented result."));
+        assertTrue(userPrompt.contains("attachedComments:\n    - Assumes positive input"));
+        assertTrue(userPrompt.contains("bodyComments:\n    - Saturates on overflow"));
+        assertTrue(userPrompt.contains("s1 [org.example.Helper] Helper.tag()->String"));
+        assertTrue(userPrompt.contains("documentation: none (reason=SOURCE_NOT_FOUND)"));
+        assertTrue(userPrompt.contains("Callable members:\n"));
+        assertEquals(1, countOccurrences(userPrompt, "Performs arithmetic operations."));
+    }
+
+    @Test
+    void intendedMode_includesRuntimeEvidenceWhenToggleIsEnabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+
+        String userPrompt = PostProcessingPromptRenderer.build(context, true, options)
+                .getMessages().get(1).getContent();
+
+        assertTrue(userPrompt.contains("s0 v0 : java.lang.Object runtime=java.lang.String |"), userPrompt);
+        assertTrue(userPrompt.contains("Exceptions:\n"));
+        assertTrue(userPrompt.contains("java.lang.IllegalStateException"));
+        assertTrue(userPrompt.contains("EvoSuite-observed candidate facts:\n"));
+        assertTrue(userPrompt.contains("Observations:\n"));
+        assertTrue(userPrompt.contains("Context-valid candidate selection:"));
+        assertTrue(userPrompt.contains("Documentation:\n"));
+        assertTrue(userPrompt.contains("Computes the documented result."));
+        assertTrue(userPrompt.contains("Callable members:\n"));
+    }
+
+    @Test
+    void intendedMode_respectsDocumentationEvidenceToggles() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = false;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = false;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+
+        String documentation = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertFalse(documentation.contains("Performs arithmetic operations."));
+        assertTrue(documentation.contains("memberJavadoc: Computes the documented result."));
+        assertFalse(documentation.contains("Assumes positive input"));
+        assertFalse(documentation.contains("Saturates on overflow"));
+    }
+
+    private static OracleContext buildIntendedOracleContext(PostProcessingOptions options)
+            throws Exception {
+        DefaultTestCase test = new DefaultTestCase();
+        MethodStatement statement = new MethodStatement(
+                test,
+                new GenericMethod(
+                        PromptRuntimeTypeFixture.class.getMethod("compute"),
+                        PromptRuntimeTypeFixture.class),
+                null,
+                Collections.emptyList());
+        test.addStatement(statement);
+
+        ExecutionResult result = new ExecutionResult(test);
+        Scope scope = new Scope();
+        scope.setObject(statement.getReturnValue(), "buggyRuntimeValue");
+        result.setFinalScope(scope);
+        result.reportNewThrownException(0, new IllegalStateException("buggy boom"));
+
+        NullAssertion candidate = new NullAssertion();
+        candidate.setSource(statement.getReturnValue());
+        candidate.setValue(Boolean.FALSE);
+
+        MemberDocumentation memberDocs = new MemberDocumentation(
+                "Performs arithmetic operations.",
+                "Computes the documented result.",
+                Collections.singletonList("Assumes positive input"),
+                Collections.singletonList("Saturates on overflow"));
+        StatementDocumentation documentedEntry = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.compute(int)->Object",
+                ExtractionReasonCode.DOCUMENTED,
+                memberDocs,
+                null,
+                "");
+        StatementDocumentation missingEntry = new StatementDocumentation(
+                "s1",
+                1,
+                "org.example.Helper",
+                MemberKind.METHOD,
+                "Helper.tag()->String",
+                ExtractionReasonCode.SOURCE_NOT_FOUND,
+                MemberDocumentation.empty(),
+                null,
+                "Source unavailable");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Calculator",
+                "Performs arithmetic operations.",
+                ExtractionReasonCode.DOCUMENTED,
+                "",
+                Arrays.asList(documentedEntry, missingEntry),
+                DocumentationCoverageOutcome.PARTIAL_DOCUMENTATION);
+
+        return OracleContext.from(test, result, Collections.singletonList(candidate),
+                documentation, options);
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        int count = 0;
+        int index = 0;
+        while ((index = text.indexOf(needle, index)) >= 0) {
+            count++;
+            index += needle.length();
+        }
+        return count;
+    }
+
     private static String sha256(String value) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
@@ -214,5 +396,11 @@ class PostProcessingPromptRendererTest {
         OracleContext context = OracleContext.from(test, null,
                 Collections.emptyList(), options);
         return PostProcessingPromptRenderer.build(context, assertionsEnabled, options);
+    }
+
+    public static final class PromptRuntimeTypeFixture {
+        public static Object compute() {
+            return "buggyRuntimeValue";
+        }
     }
 }

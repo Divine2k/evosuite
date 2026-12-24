@@ -45,6 +45,7 @@ import org.evosuite.testcase.TestChromosome;
 import org.evosuite.testcase.TestPresentationMetadata;
 import org.evosuite.testcase.execution.ExecutionResult;
 import org.evosuite.testcase.execution.Scope;
+import org.evosuite.testcase.statements.ConstructorStatement;
 import org.evosuite.testcase.statements.UninterpretedStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
 import org.evosuite.testcase.TestFitnessFunction;
@@ -53,9 +54,11 @@ import org.evosuite.testsuite.MinimizationResult;
 import org.evosuite.testsuite.MinimizationStatus;
 import org.evosuite.testsuite.MinimizationStopCause;
 import org.evosuite.testsuite.TestSuiteChromosome;
+import org.evosuite.utils.generic.GenericConstructor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
@@ -1767,7 +1770,10 @@ class LlmPostProcessorTest {
         assertEquals(1, model.messages.size());
         String userPrompt = model.messages.get(0).get(1).getContent();
         assertTrue(userPrompt.contains("assertions"));
-        assertTrue(userPrompt.contains("EvoSuite-observed candidate facts:\nnone\n"));
+        assertFalse(userPrompt.contains("EvoSuite-observed candidate facts:"));
+        assertFalse(userPrompt.contains("Observations:"));
+        assertFalse(userPrompt.contains("Exceptions:"));
+        assertTrue(userPrompt.contains("Documentation:\n"));
     }
 
     @Test
@@ -1792,6 +1798,63 @@ class LlmPostProcessorTest {
 
         assertEquals(1, candidateRunner.calls);
         assertTrue(test.getAssertions().isEmpty());
+        String userPrompt = model.messages.get(0).get(1).getContent();
+        assertTrue(userPrompt.contains("EvoSuite-observed candidate facts:\n"));
+        assertTrue(userPrompt.contains("Observations:\n"));
+        assertTrue(userPrompt.contains("Documentation:\n"));
+    }
+
+    @Test
+    void intendedModeExtractsDocumentationIntoPrompt(@TempDir Path tempDir) throws Exception {
+        String originalSourceRoots = Properties.LLM_SOURCE_ROOTS;
+        try {
+            Path sourceFile = tempDir.resolve("org/evosuite/llm/postprocess/OrchestratorHappyFixture.java");
+            Files.createDirectories(sourceFile.getParent());
+            Files.write(sourceFile, String.join("\n",
+                    "package org.evosuite.llm.postprocess;",
+                    "/** Immutable value wrapper. */",
+                    "public class OrchestratorHappyFixture {",
+                    "    /** Creates wrapper with initial count. */",
+                    "    public OrchestratorHappyFixture(int initial) {}",
+                    "}").getBytes(StandardCharsets.UTF_8));
+
+            Properties.LLM_POSTPROCESSING_ENABLED = true;
+            Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+            Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+            Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+            Properties.LLM_SOURCE_ROOTS = tempDir.toString();
+            Properties.TARGET_CLASS = OrchestratorHappyFixture.class.getName();
+
+            DefaultTestCase test = new DefaultTestCase();
+            VariableReference intVar = test.addStatement(new IntPrimitiveStatement(test, 3));
+            test.addStatement(new ConstructorStatement(
+                    test,
+                    new GenericConstructor(
+                            OrchestratorHappyFixture.class.getConstructor(int.class),
+                            OrchestratorHappyFixture.class),
+                    Collections.singletonList(intVar)));
+            TestSuiteChromosome suite = new TestSuiteChromosome();
+            suite.addTest(test);
+            markAllTestsExecutedNormally(suite);
+
+            QueueCapturingModel model = new QueueCapturingModel();
+            model.enqueue("{\"schemaVersion\":2}");
+            LlmPostProcessor phaseProcessor = processor(createService(model, 5));
+
+            run(phaseProcessor, suite);
+
+            assertEquals(1, model.messages.size());
+            String userPrompt = model.messages.get(0).get(1).getContent();
+            assertTrue(userPrompt.contains("Documentation:\n"));
+            assertTrue(userPrompt.contains("Immutable value wrapper."));
+            assertTrue(userPrompt.contains("Creates wrapper with initial count."));
+            assertTrue(userPrompt.contains("new OrchestratorHappyFixture(int)"));
+            assertFalse(userPrompt.contains("Observations:\n"));
+            assertFalse(userPrompt.contains("EvoSuite-observed candidate facts:\n"));
+            assertFalse(userPrompt.contains("Exceptions:\n"));
+        } finally {
+            Properties.LLM_SOURCE_ROOTS = originalSourceRoots;
+        }
     }
 
     @Test
