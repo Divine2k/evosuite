@@ -35,4 +35,5 @@ javac.*.args
 .claude/
 GEMINI.md
 .agents/
+.gradle/
 
