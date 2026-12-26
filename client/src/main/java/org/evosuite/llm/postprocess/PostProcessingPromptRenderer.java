@@ -47,7 +47,8 @@ final class PostProcessingPromptRenderer {
             throw new IllegalArgumentException("Production prompt rendering requires options");
         }
         List<LlmMessage> messages = new ArrayList<>();
-        messages.add(LlmMessage.system(new SystemPromptProvider().getPostProcessingSystemPrompt()));
+        messages.add(LlmMessage.system(
+                new SystemPromptProvider().getPostProcessingSystemPrompt(options.oracleMode())));
         messages.add(LlmMessage.user(userPrompt(context, assertionsEnabled, options)));
         return new PromptResult.Builder().messages(messages).build();
     }
@@ -59,6 +60,8 @@ final class PostProcessingPromptRenderer {
         boolean variableNames = options.features().variableNames();
         boolean comments = options.features().comments();
         boolean sectionBreaks = options.features().sectionBreaks();
+        boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
+        boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
         StringBuilder builder = new StringBuilder();
         builder.append("Prompt version: ").append(options.promptVersion()).append('\n');
         builder.append("Target class: ").append(nullToEmpty(options.targetClass())).append('\n');
@@ -86,8 +89,13 @@ final class PostProcessingPromptRenderer {
         if (variableNames) {
             builder.append("- Propose names for every nameable vN whose current rendered name is generic, type-only, "
                     + "or numeric-suffixed.\n");
-            builder.append("- Variable names must describe the variable's role in this test, using constructor "
-                    + "arguments, method-call receivers/arguments, observations, and later use sites.\n");
+            if (includeRuntimeEvidence) {
+                builder.append("- Variable names must describe the variable's role in this test, using constructor "
+                        + "arguments, method-call receivers/arguments, observations, and later use sites.\n");
+            } else {
+                builder.append("- Variable names must describe the variable's role in this test, using constructor "
+                        + "arguments, method-call receivers/arguments, and later use sites.\n");
+            }
             builder.append("- The variableNames object should normally include every current rendered name ending in "
                     + "digits; leave one out only when renaming it would be misleading or unsafe.\n");
             builder.append("- Do not merely remove leading zeroes or keep type-only names such as object0, string1, "
@@ -123,8 +131,6 @@ final class PostProcessingPromptRenderer {
             builder.append("- Assertions are disabled for this test; omit the assertions field.\n");
         }
         builder.append("- Omit fields you do not want to change; empty arrays/objects are allowed.\n\n");
-        boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
-        boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
         builder.append("Generated test statements:\n");
         builder.append(annotatedText(context, options));
         if (includeRuntimeEvidence) {
@@ -475,40 +481,91 @@ final class PostProcessingPromptRenderer {
                                              PostProcessingOptions options) {
         int maximum = options.assertionPolicy().maxAssertions();
         int preferred = Math.min(3, maximum);
+        boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
+        boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
         builder.append("- Return up to ").append(maximum).append(" grounded assertions");
         if (preferred > 0) {
             builder.append("; prefer 1-").append(preferred)
                     .append(" high-value assertions over verbosity");
         }
         builder.append(".\n");
-        builder.append("- When a stable non-input observation or selectable candidate supports a useful oracle, "
-                + "normally return at least one.\n");
-        builder.append("- Observations with provenance INPUT are setup values; do not assert them directly.\n");
-        builder.append("- Candidate facts with candidateId are validated EvoSuite assertions. Select one with "
-                + "{\"assertionId\":\"aN\",\"candidateId\":\"cN\"}; do not copy or reconstruct it.\n");
-        builder.append("- You may select useful candidates and propose assertions that add semantic value.\n");
-        builder.append("- Observations with complete=false are truncated; do not use them for exact equality, exact "
-                + "size, or exact content assertions.\n");
+        if (!intendedMode && includeRuntimeEvidence) {
+            builder.append("- When a stable non-input observation or selectable candidate supports a useful oracle, "
+                    + "normally return at least one.\n");
+        } else if (intendedMode && !includeRuntimeEvidence) {
+            builder.append("- When the documentation, method signatures, and listed callable members support a useful "
+                    + "intended-behavior oracle for the calls in this test, normally return at least one; do not "
+                    + "assert trivially on setup literal inputs alone.\n");
+        } else if (intendedMode) {
+            builder.append("- When the documentation, method signatures, listed callable members, or supporting "
+                    + "runtime evidence support a useful intended-behavior oracle, normally return at least one.\n");
+        } else {
+            builder.append("- When the test statements and listed callable members support a useful oracle, "
+                    + "normally return at least one; do not assert trivially on setup literal inputs alone.\n");
+        }
+        if (includeRuntimeEvidence) {
+            builder.append("- Observations with provenance INPUT are setup values; do not assert them directly.\n");
+            builder.append("- Candidate facts with candidateId are validated EvoSuite assertions. Select one with "
+                    + "{\"assertionId\":\"aN\",\"candidateId\":\"cN\"}; do not copy or reconstruct it.\n");
+            builder.append("- You may select useful candidates and propose assertions that add semantic value.\n");
+            builder.append("- Observations with complete=false are truncated; do not use them for exact equality, "
+                    + "exact size, or exact content assertions.\n");
+        }
         builder.append("- Call only callable members listed in the Callable members section. Those entries are the "
                 + "purity allowlist; if it says none, do not call instance methods.\n");
         builder.append("- Assertion kind must be one of EQUALS, NOT_EQUALS, TRUE, FALSE, NULL, NOT_NULL, SAME, "
                 + "NOT_SAME, CONTAINS, NOT_CONTAINS, SIZE_EQUALS, MAP_CONTAINS_KEY, IS_EMPTY, GREATER, LESS, "
                 + "GREATER_EQUALS, LESS_EQUALS.\n");
-        builder.append("- Prefer the highest-value grounded oracles, whether selected candidates or novel assertions. "
-                + "Novel assertions are especially useful for relationships between two observed SUT results, "
-                + "constructed expected values via allowlisted immutable constructors or pure static factories, and "
-                + "meaningful object/collection state.\n");
+        if (!intendedMode && includeRuntimeEvidence) {
+            builder.append("- Prefer the highest-value grounded oracles, whether selected candidates or novel "
+                    + "assertions. Novel assertions are especially useful for relationships between two observed SUT "
+                    + "results, constructed expected values via allowlisted immutable constructors or pure static "
+                    + "factories, and meaningful object/collection state.\n");
+        } else if (intendedMode && !includeRuntimeEvidence) {
+            builder.append("- Prefer the highest-value specification-grounded assertions covering documented return "
+                    + "values, meaningful post-call object/collection state, relationships between call results, and "
+                    + "constructed expected values via allowlisted immutable constructors or pure static factories.\n");
+        } else if (intendedMode) {
+            builder.append("- Prefer the highest-value specification-grounded assertions, whether selected candidates "
+                    + "that agree with the documentation or novel assertions for documented return values, "
+                    + "relationships between SUT results, constructed expected values via allowlisted immutable "
+                    + "constructors or pure static factories, and meaningful object/collection state.\n");
+        } else {
+            builder.append("- Prefer the highest-value grounded assertions covering return values, relationships "
+                    + "between SUT results, constructed expected values via allowlisted immutable constructors or "
+                    + "pure static factories, and meaningful object/collection state.\n");
+        }
         builder.append("- GREATER/LESS/GREATER_EQUALS/LESS_EQUALS assert that actual compares to expected (GREATER "
                 + "means actual > expected) and require numeric operands.\n");
-        builder.append("- Assertion intent is optional and currently must be REGRESSION; do not infer "
-                + "specification-expected behavior beyond the observed SUT behavior.\n");
+        if (intendedMode) {
+            builder.append("- Derive expected return values and post-call object/collection state from the "
+                    + "Documentation section, method signatures, and Callable members using the stable sN and vN "
+                    + "ids.\n");
+            if (includeRuntimeEvidence) {
+                builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
+                        + "runtime observations and candidate facts may reflect bugs in the current implementation "
+                        + "and must not override documented behavior.\n");
+            }
+            builder.append("- If documentation for a called member is partial or missing, rely on any available class "
+                    + "Javadoc, signatures, and callable members; if no reliable expected behavior can be determined, "
+                    + "return assertions as [] with assertionDecision NO_SAFE_ORACLE instead of guessing.\n");
+        } else {
+            builder.append("- Assertion intent is optional and currently must be REGRESSION; do not infer "
+                    + "specification-expected behavior beyond the observed SUT behavior.\n");
+        }
         builder.append("- Assertions are attached after the final test statement; do not emit placement or "
                 + "afterStatementId for assertions.\n");
         builder.append("- Collection assertion aliases are allowed: CONTAINS/NOT_CONTAINS may use container+element, "
                 + "SIZE_EQUALS may use target+size, MAP_CONTAINS_KEY may use map+key, and IS_EMPTY may use target.\n");
-        builder.append("- Assertion expressions must use only the canonical Java expression dialect accepted by the "
-                + "parser: literals, stable variable ids, listed callable members, simple field/array access, pure "
-                + "arithmetic/boolean/comparison operators, and observed-literal one-dimensional arrays.\n");
+        if (includeRuntimeEvidence) {
+            builder.append("- Assertion expressions must use only the canonical Java expression dialect accepted by "
+                    + "the parser: literals, stable variable ids, listed callable members, simple field/array access, "
+                    + "pure arithmetic/boolean/comparison operators, and observed-literal one-dimensional arrays.\n");
+        } else {
+            builder.append("- Assertion expressions must use only the canonical Java expression dialect accepted by "
+                    + "the parser: literals, stable variable ids, listed callable members, simple field/array access, "
+                    + "pure arithmetic/boolean/comparison operators, and literal one-dimensional arrays.\n");
+        }
         builder.append("- Even when proposing variableNames, assertion expressions must use the stable vN ids, not the "
                 + "proposed names.\n");
         builder.append("- Chained calls are allowed only when every call in the chain is listed for the receiver "
@@ -525,9 +582,14 @@ final class PostProcessingPromptRenderer {
         builder.append("- Array EQUALS assertions require compatible one-dimensional array operands; do not use "
                 + "NOT_EQUALS on arrays.\n");
         builder.append("- If assertions is non-empty, set assertionDecision to PROPOSED and omit noAssertionReason.\n");
-        builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose noAssertionReason "
-                + "from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, CANDIDATE_REDUNDANCY, "
-                + "ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, OTHER.\n");
+        if (includeRuntimeEvidence) {
+            builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose "
+                    + "noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, "
+                    + "CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, OTHER.\n");
+        } else {
+            builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose "
+                    + "noAssertionReason from NO_LEGAL_CALLABLE, THROWING_TEST, ONLY_SETUP_VALUES, OTHER.\n");
+        }
     }
 
     private static void appendEnabledField(StringBuilder builder, String field, boolean enabled) {

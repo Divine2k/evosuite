@@ -308,6 +308,70 @@ class PostProcessingPromptRendererTest {
         assertFalse(documentation.contains("Saturates on overflow"));
     }
 
+    @Test
+    void intendedMode_rewritesPromptRulesAndGatesObservationRulesWhenRuntimeEvidenceDisabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.LLM_POSTPROCESSING_VARIABLE_NAMES = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+        PromptResult prompt = PostProcessingPromptRenderer.build(context, true, options);
+        String systemPrompt = prompt.getMessages().get(0).getContent();
+        String userPrompt = prompt.getMessages().get(1).getContent();
+
+        assertTrue(systemPrompt.contains("documented intended behavior"));
+        assertFalse(systemPrompt.contains("preserve the existing runtime values and control flow"));
+
+        assertTrue(userPrompt.contains("using constructor arguments, method-call receivers/arguments, and later use sites."));
+        assertFalse(userPrompt.contains("receivers/arguments, observations, and later use sites."));
+        assertTrue(userPrompt.contains("Derive expected return values and post-call object/collection state from the Documentation section"));
+        assertTrue(userPrompt.contains("return assertions as [] with assertionDecision NO_SAFE_ORACLE instead of guessing."));
+        assertTrue(userPrompt.contains("literal one-dimensional arrays."));
+        assertTrue(userPrompt.contains("choose noAssertionReason from NO_LEGAL_CALLABLE, THROWING_TEST, ONLY_SETUP_VALUES, OTHER."));
+
+        assertFalse(userPrompt.contains("do not infer specification-expected behavior"));
+        assertFalse(userPrompt.contains("Observations with provenance INPUT"));
+        assertFalse(userPrompt.contains("Candidate facts with candidateId"));
+        assertFalse(userPrompt.contains("Observations with complete=false"));
+        assertFalse(userPrompt.contains("observed-literal one-dimensional arrays"));
+        assertFalse(userPrompt.contains("NO_STABLE_OBSERVATION"));
+        assertFalse(userPrompt.contains("CANDIDATE_REDUNDANCY"));
+        assertFalse(userPrompt.contains("TRUNCATED_OBSERVATION"));
+    }
+
+    @Test
+    void intendedMode_prioritizesDocumentationOverRuntimeEvidenceWhenToggleIsEnabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.LLM_POSTPROCESSING_VARIABLE_NAMES = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+        PromptResult prompt = PostProcessingPromptRenderer.build(context, true, options);
+        String systemPrompt = prompt.getMessages().get(0).getContent();
+        String userPrompt = prompt.getMessages().get(1).getContent();
+
+        assertTrue(systemPrompt.contains("documented intended behavior"));
+        assertTrue(userPrompt.contains("receivers/arguments, observations, and later use sites."));
+        assertTrue(userPrompt.contains("Observations with provenance INPUT"));
+        assertTrue(userPrompt.contains("Candidate facts with candidateId"));
+        assertTrue(userPrompt.contains("Derive expected return values and post-call object/collection state from the Documentation section"));
+        assertTrue(userPrompt.contains("Treat the Documentation section as the source of truth for intended behavior"));
+        assertTrue(userPrompt.contains("NO_STABLE_OBSERVATION"));
+        assertFalse(userPrompt.contains("do not infer specification-expected behavior"));
+    }
+
     private static OracleContext buildIntendedOracleContext(PostProcessingOptions options)
             throws Exception {
         DefaultTestCase test = new DefaultTestCase();

@@ -23,6 +23,7 @@ import org.evosuite.Properties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -101,5 +102,21 @@ class SystemPromptProviderTest {
         assertFalse(prompt.contains("Start your response with the first import"));
         assertFalse(prompt.contains("Return raw Java code"));
         assertFalse(prompt.contains("Provide only the necessary imports"));
+    }
+
+    @Test
+    void postProcessingPromptSwitchesBehaviorRuleForIntendedMode() {
+        SystemPromptProvider provider = new SystemPromptProvider();
+
+        String defaultPrompt = provider.getPostProcessingSystemPrompt();
+        String regressionPrompt = provider.getPostProcessingSystemPrompt(Properties.OracleMode.REGRESSION);
+        String intendedPrompt = provider.getPostProcessingSystemPrompt(Properties.OracleMode.INTENDED);
+
+        assertEquals(defaultPrompt, regressionPrompt);
+        assertTrue(intendedPrompt.contains("Return STRICT JSON only"));
+        assertTrue(intendedPrompt.contains("Do NOT reorder, remove, rewrite, or add executable test statements"));
+        assertTrue(intendedPrompt.contains("documented intended behavior"));
+        assertTrue(intendedPrompt.contains("potentially buggy runtime behavior"));
+        assertFalse(intendedPrompt.contains("preserve the existing runtime values and control flow"));
     }
 }

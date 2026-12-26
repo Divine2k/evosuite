@@ -51,6 +51,16 @@ public class SystemPromptProvider {
      * structured edit plan, not rewritten Java tests.
      */
     public String getPostProcessingSystemPrompt() {
+        return getPostProcessingSystemPrompt(Properties.OracleMode.REGRESSION);
+    }
+
+    public String getPostProcessingSystemPrompt(Properties.OracleMode oracleMode) {
+        String behaviorRule = oracleMode == Properties.OracleMode.INTENDED
+                ? "Names, comments, and section breaks must preserve the existing test statements and control flow; "
+                        + "assertions must express the documented intended behavior rather than copying potentially "
+                        + "buggy runtime behavior. "
+                : "Names, comments, section breaks, and assertions must preserve the existing runtime values and "
+                        + "control flow. ";
         return "You are a post-processing assistant for EvoSuite-generated Java tests. "
                 + "Return STRICT JSON only, matching the schema requested by the user. "
                 + "Do NOT return markdown code fences, prose, imports, class declarations, @Test methods, "
@@ -59,8 +69,7 @@ public class SystemPromptProvider {
                 + "Do NOT emit JUnit assertion calls; represent assertions only as canonical JSON assertion objects. "
                 + "You may include Java expressions only inside JSON expression fields. "
                 + "Use only the statement and variable IDs provided by the user. "
-                + "Names, comments, section breaks, and assertions must preserve the existing runtime values and "
-                        + "control flow. "
+                + behaviorRule
                 + "If your response is not a single JSON object, your response is INVALID.";
     }
 

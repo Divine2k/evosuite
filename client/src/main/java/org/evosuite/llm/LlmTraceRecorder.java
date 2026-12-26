@@ -485,12 +485,19 @@ public class LlmTraceRecorder {
                 configuration.getPostProcessingCapabilities());
         traceRecord.put("postprocessing_repair_policy",
                 configuration.getPostProcessingRepairPolicy());
-        traceRecord.put("system_prompt_hash", PostProcessingSystemPromptHash.VALUE);
+        traceRecord.put("system_prompt_hash",
+                PostProcessingSystemPromptHash.forMode(Properties.ORACLE_MODE));
     }
 
-    /** The post-processing system prompt is a constant, so its hash is computed once. */
     private static final class PostProcessingSystemPromptHash {
-        static final String VALUE = contentHash(new SystemPromptProvider().getPostProcessingSystemPrompt());
+        private static final String REGRESSION_VALUE = contentHash(
+                new SystemPromptProvider().getPostProcessingSystemPrompt(Properties.OracleMode.REGRESSION));
+        private static final String INTENDED_VALUE = contentHash(
+                new SystemPromptProvider().getPostProcessingSystemPrompt(Properties.OracleMode.INTENDED));
+
+        static String forMode(Properties.OracleMode oracleMode) {
+            return oracleMode == Properties.OracleMode.INTENDED ? INTENDED_VALUE : REGRESSION_VALUE;
+        }
     }
 
     private static String contentHash(String content) {

@@ -282,12 +282,58 @@ class LlmAssertionRepairerTest {
         assertTrue(noRuntimePrompt.contains("available documentation"));
 
         Properties.INCLUDE_RUNTIME_EVIDENCE = true;
-        PostProcessingOptions runtimeOptions = PostProcessingOptions.fromProperties();
-        OracleContext runtimeContext = intendedRepairContext(runtimeOptions);
-        String runtimePrompt = LlmAssertionRepairer.buildRepairMessages(
-                runtimeContext, rejected, runtimeOptions).get(1).getContent();
-        assertTrue(runtimePrompt.contains("Assertion did not hold in the final scope"));
-        assertTrue(runtimePrompt.contains("stable observation"));
+        PostProcessingOptions intendedRuntimeOptions = PostProcessingOptions.fromProperties();
+        OracleContext intendedRuntimeContext = intendedRepairContext(intendedRuntimeOptions);
+        String intendedRuntimePrompt = LlmAssertionRepairer.buildRepairMessages(
+                intendedRuntimeContext, rejected, intendedRuntimeOptions).get(1).getContent();
+        assertTrue(intendedRuntimePrompt.contains("Assertion did not hold in the final scope"));
+        assertTrue(intendedRuntimePrompt.contains("Treat the Documentation section as the source of truth"));
+        assertTrue(intendedRuntimePrompt.contains("available documentation"));
+        assertFalse(intendedRuntimePrompt.contains("stable observation"));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        PostProcessingOptions regressionOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionContext = intendedRepairContext(regressionOptions);
+        String regressionPrompt = LlmAssertionRepairer.buildRepairMessages(
+                regressionContext, rejected, regressionOptions).get(1).getContent();
+        assertTrue(regressionPrompt.contains("Assertion did not hold in the final scope"));
+        assertTrue(regressionPrompt.contains("stable observation"));
+        assertFalse(regressionPrompt.contains("Treat the Documentation section as the source of truth"));
+    }
+
+    @Test
+    void repairSystemPromptMatchesOracleMode() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        PostProcessingOptions intendedOptions = PostProcessingOptions.fromProperties();
+        OracleContext intendedContext = intendedRepairContext(intendedOptions);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"TRUE\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult intendedParsed = LlmPostProcessingResponseParser.parse(
+                raw, intendedContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> intendedRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        intendedParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String intendedSystem = LlmAssertionRepairer.buildRepairMessages(
+                intendedContext, intendedRejected, intendedOptions).get(0).getContent();
+        assertTrue(intendedSystem.contains("documented intended behavior"));
+        assertFalse(intendedSystem.contains("preserve the existing runtime values and control flow"));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        PostProcessingOptions regressionOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionContext = intendedRepairContext(regressionOptions);
+        LlmPostProcessingParseResult regressionParsed = LlmPostProcessingResponseParser.parse(
+                raw, regressionContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> regressionRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        regressionParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String regressionSystem = LlmAssertionRepairer.buildRepairMessages(
+                regressionContext, regressionRejected, regressionOptions).get(0).getContent();
+        assertTrue(regressionSystem.contains("preserve the existing runtime values and control flow"));
+        assertFalse(regressionSystem.contains("documented intended behavior"));
     }
 
     private static OracleContext intendedRepairContext(PostProcessingOptions options) throws Exception {
