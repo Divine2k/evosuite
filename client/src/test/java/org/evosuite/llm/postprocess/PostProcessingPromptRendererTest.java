@@ -131,7 +131,8 @@ class PostProcessingPromptRendererTest {
         assertTrue(userPrompt.contains("Array EQUALS assertions require compatible one-dimensional array operands"));
         assertTrue(userPrompt.contains("preserve Java quoting and escaping"));
         assertTrue(userPrompt.contains("Use CONTAINS, SIZE_EQUALS, MAP_CONTAINS_KEY, or IS_EMPTY only when"));
-        assertTrue(userPrompt.contains("\"kind\":\"TRUE\",\"actual\":\"optionalExpression\",\"intent\""));
+        assertTrue(userPrompt.contains("\"kind\":\"TRUE\",\"actual\":\"optionalExpression\",\"intent\":\"REGRESSION\""));
+        assertFalse(userPrompt.contains("MISSING_DOCUMENTATION"));
         assertFalse(userPrompt.contains("\"kind\":\"TRUE\",\"actual\":\"optionalExpression\",\"expected\""));
         assertFalse(userPrompt.contains("Collection size:"));
         assertTrue(userPrompt.contains("do not emit placement or afterStatementId for assertions"));
@@ -328,12 +329,15 @@ class PostProcessingPromptRendererTest {
         assertTrue(systemPrompt.contains("documented intended behavior"));
         assertFalse(systemPrompt.contains("preserve the existing runtime values and control flow"));
 
+        assertTrue(userPrompt.contains("\"intent\":\"INTENDED\""));
+        assertFalse(userPrompt.contains("\"intent\":\"REGRESSION\""));
         assertTrue(userPrompt.contains("using constructor arguments, method-call receivers/arguments, and later use sites."));
         assertFalse(userPrompt.contains("receivers/arguments, observations, and later use sites."));
         assertTrue(userPrompt.contains("Derive expected return values and post-call object/collection state from the Documentation section"));
         assertTrue(userPrompt.contains("return assertions as [] with assertionDecision NO_SAFE_ORACLE instead of guessing."));
+        assertTrue(userPrompt.contains("Assertion intent is optional and defaults to INTENDED."));
         assertTrue(userPrompt.contains("literal one-dimensional arrays."));
-        assertTrue(userPrompt.contains("choose noAssertionReason from NO_LEGAL_CALLABLE, THROWING_TEST, ONLY_SETUP_VALUES, OTHER."));
+        assertTrue(userPrompt.contains("choose noAssertionReason from NO_LEGAL_CALLABLE, THROWING_TEST, ONLY_SETUP_VALUES, MISSING_DOCUMENTATION, OTHER."));
 
         assertFalse(userPrompt.contains("do not infer specification-expected behavior"));
         assertFalse(userPrompt.contains("Observations with provenance INPUT"));
@@ -363,12 +367,15 @@ class PostProcessingPromptRendererTest {
         String userPrompt = prompt.getMessages().get(1).getContent();
 
         assertTrue(systemPrompt.contains("documented intended behavior"));
+        assertTrue(userPrompt.contains("\"intent\":\"INTENDED\""));
+        assertFalse(userPrompt.contains("\"intent\":\"REGRESSION\""));
         assertTrue(userPrompt.contains("receivers/arguments, observations, and later use sites."));
         assertTrue(userPrompt.contains("Observations with provenance INPUT"));
         assertTrue(userPrompt.contains("Candidate facts with candidateId"));
         assertTrue(userPrompt.contains("Derive expected return values and post-call object/collection state from the Documentation section"));
         assertTrue(userPrompt.contains("Treat the Documentation section as the source of truth for intended behavior"));
-        assertTrue(userPrompt.contains("NO_STABLE_OBSERVATION"));
+        assertTrue(userPrompt.contains("Assertion intent is optional and defaults to INTENDED."));
+        assertTrue(userPrompt.contains("choose noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, MISSING_DOCUMENTATION, OTHER."));
         assertFalse(userPrompt.contains("do not infer specification-expected behavior"));
     }
 

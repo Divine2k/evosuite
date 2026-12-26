@@ -27,6 +27,7 @@ import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
+import org.evosuite.Properties;
 import org.evosuite.assertion.CanonicalAssertionRenderer;
 import org.evosuite.assertion.TemplateAssertionKind;
 
@@ -58,6 +59,9 @@ public final class LlmPostProcessingResponseParser {
     private static final Set<String> NO_ASSERTION_REASONS = allowedFields(
             "NO_STABLE_OBSERVATION", "NO_LEGAL_CALLABLE", "THROWING_TEST", "CANDIDATE_REDUNDANCY",
             "ONLY_SETUP_VALUES", "TRUNCATED_OBSERVATION", "OTHER");
+    private static final Set<String> INTENDED_NO_ASSERTION_REASONS = allowedFields(
+            "NO_STABLE_OBSERVATION", "NO_LEGAL_CALLABLE", "THROWING_TEST", "CANDIDATE_REDUNDANCY",
+            "ONLY_SETUP_VALUES", "TRUNCATED_OBSERVATION", "MISSING_DOCUMENTATION", "OTHER");
     private static final Set<String> ASSERTION_FIELDS = allowedFields("assertionId", "kind", "expected", "actual",
             "delta", "purpose", "intent", "container", "element", "target", "size", "map", "key",
             "candidateId", "value", "expression");
@@ -612,8 +616,10 @@ public final class LlmPostProcessingResponseParser {
                         "assertionDecision must be PROPOSED or NO_SAFE_ORACLE");
                 decision = null;
             }
+            Set<String> allowedNoAssertionReasons = isIntendedMode()
+                    ? INTENDED_NO_ASSERTION_REASONS : NO_ASSERTION_REASONS;
             if (reasonNode != null && !reasonNode.isNull()
-                    && (reason == null || !NO_ASSERTION_REASONS.contains(reason.trim()))) {
+                    && (reason == null || !allowedNoAssertionReasons.contains(reason.trim()))) {
                 diagnostic(DiagnosticCode.INVALID_FIELD, "noAssertionReason",
                         "Unknown noAssertionReason");
                 reason = null;
@@ -712,9 +718,14 @@ public final class LlmPostProcessingResponseParser {
             return owner + "." + member;
         }
 
+        private boolean isIntendedMode() {
+            return options().oracleMode() == Properties.OracleMode.INTENDED;
+        }
+
         private String parseAssertionIntent(JsonNode node, String path) {
+            boolean intendedMode = isIntendedMode();
             if (node == null || node.isNull()) {
-                return "REGRESSION";
+                return intendedMode ? "INTENDED" : "REGRESSION";
             }
             String intent = text(node);
             if (intent == null || intent.trim().isEmpty()) {
@@ -722,6 +733,17 @@ public final class LlmPostProcessingResponseParser {
                 return null;
             }
             intent = intent.trim();
+            if (intendedMode) {
+                if ("INTENDED".equals(intent) || "SPECIFICATION".equals(intent)) {
+                    return "INTENDED";
+                }
+                if ("REGRESSION".equals(intent)) {
+                    return "REGRESSION";
+                }
+                diagnostic(DiagnosticCode.UNSUPPORTED_KIND, path,
+                        "Only INTENDED, SPECIFICATION, or REGRESSION assertion intent is supported in INTENDED mode");
+                return null;
+            }
             if (!"REGRESSION".equals(intent)) {
                 diagnostic(DiagnosticCode.UNSUPPORTED_KIND, path,
                         "Only REGRESSION assertion intent is supported by schema version 2");

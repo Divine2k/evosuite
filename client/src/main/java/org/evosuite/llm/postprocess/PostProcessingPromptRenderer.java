@@ -75,7 +75,7 @@ final class PostProcessingPromptRenderer {
         builder.append("Return this JSON shape with schemaVersion ")
                 .append(options.responseSchemaVersion()).append(":\n");
         appendResponseShape(builder, assertionsEnabled, testNames, variableNames,
-                comments, sectionBreaks);
+                comments, sectionBreaks, intendedMode);
         builder.append("\n\n");
         if (assertionsEnabled) {
             appendAssertionExamples(builder, context, options);
@@ -549,6 +549,7 @@ final class PostProcessingPromptRenderer {
             builder.append("- If documentation for a called member is partial or missing, rely on any available class "
                     + "Javadoc, signatures, and callable members; if no reliable expected behavior can be determined, "
                     + "return assertions as [] with assertionDecision NO_SAFE_ORACLE instead of guessing.\n");
+            builder.append("- Assertion intent is optional and defaults to INTENDED.\n");
         } else {
             builder.append("- Assertion intent is optional and currently must be REGRESSION; do not infer "
                     + "specification-expected behavior beyond the observed SUT behavior.\n");
@@ -582,7 +583,16 @@ final class PostProcessingPromptRenderer {
         builder.append("- Array EQUALS assertions require compatible one-dimensional array operands; do not use "
                 + "NOT_EQUALS on arrays.\n");
         builder.append("- If assertions is non-empty, set assertionDecision to PROPOSED and omit noAssertionReason.\n");
-        if (includeRuntimeEvidence) {
+        if (intendedMode && includeRuntimeEvidence) {
+            builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose "
+                    + "noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, "
+                    + "CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, "
+                    + "MISSING_DOCUMENTATION, OTHER.\n");
+        } else if (intendedMode) {
+            builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose "
+                    + "noAssertionReason from NO_LEGAL_CALLABLE, THROWING_TEST, ONLY_SETUP_VALUES, "
+                    + "MISSING_DOCUMENTATION, OTHER.\n");
+        } else if (includeRuntimeEvidence) {
             builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose "
                     + "noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, "
                     + "CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, OTHER.\n");
@@ -600,7 +610,8 @@ final class PostProcessingPromptRenderer {
 
     private static void appendResponseShape(StringBuilder builder, boolean assertionsEnabled,
                                             boolean testNames, boolean variableNames,
-                                            boolean comments, boolean sectionBreaks) {
+                                            boolean comments, boolean sectionBreaks,
+                                            boolean intendedMode) {
         builder.append("{\"schemaVersion\":")
                 .append(LlmPostProcessingProtocol.RESPONSE_SCHEMA_VERSION);
         if (testNames) {
@@ -620,7 +631,9 @@ final class PostProcessingPromptRenderer {
             builder.append(",\"noAssertionReason\":\"required only when assertions is empty\"");
             builder.append(",\"assertions\":[{\"assertionId\":\"a0\",\"kind\":\"TRUE\",");
             builder.append("\"actual\":\"optionalExpression\",");
-            builder.append("\"intent\":\"REGRESSION\",");
+            builder.append("\"intent\":\"")
+                    .append(intendedMode ? "INTENDED" : "REGRESSION")
+                    .append("\",");
             builder.append("\"purpose\":\"optional purpose\"}]");
         }
         builder.append("}");

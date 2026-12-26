@@ -47,6 +47,7 @@ class LlmPostProcessingResponseParserTest {
     private boolean originalAllowImmutableConstructors;
     private String originalImmutableTypes;
     private String originalPureStaticAllowlist;
+    private Properties.OracleMode originalOracleMode;
 
     @BeforeEach
     void saveProperties() {
@@ -62,6 +63,7 @@ class LlmPostProcessingResponseParserTest {
         originalAllowImmutableConstructors = Properties.LLM_POSTPROCESSING_ALLOW_IMMUTABLE_CONSTRUCTORS;
         originalImmutableTypes = Properties.LLM_POSTPROCESSING_IMMUTABLE_TYPES;
         originalPureStaticAllowlist = Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST;
+        originalOracleMode = Properties.ORACLE_MODE;
         Properties.LLM_POSTPROCESSING_MAX_ASSERTIONS_PER_TEST = 5;
         Properties.LLM_POSTPROCESSING_MAX_COMMENTS_PER_TEST = 3;
         Properties.LLM_POSTPROCESSING_MAX_COMMENT_CHARS = 160;
@@ -74,6 +76,7 @@ class LlmPostProcessingResponseParserTest {
         Properties.LLM_POSTPROCESSING_ALLOW_IMMUTABLE_CONSTRUCTORS = true;
         Properties.LLM_POSTPROCESSING_IMMUTABLE_TYPES = "";
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = "";
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
     }
 
     @AfterEach
@@ -90,6 +93,7 @@ class LlmPostProcessingResponseParserTest {
         Properties.LLM_POSTPROCESSING_ALLOW_IMMUTABLE_CONSTRUCTORS = originalAllowImmutableConstructors;
         Properties.LLM_POSTPROCESSING_IMMUTABLE_TYPES = originalImmutableTypes;
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = originalPureStaticAllowlist;
+        Properties.ORACLE_MODE = originalOracleMode;
     }
 
     @Test
@@ -1320,6 +1324,70 @@ class LlmPostProcessingResponseParserTest {
         assertFalse(result.isInfrastructureFailure());
         assertEquals(0, result.getResponse().getAssertions().size());
         assertEquals(1, count(result, DiagnosticCode.INVALID_FIELD));
+    }
+
+    @Test
+    void parse_intendedModeDefaultsAndNormalizesAssertionIntent() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        String json = "{"
+                + "\"schemaVersion\":2,"
+                + "\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"NOT_NULL\",\"actual\":\"v0\"},"
+                + "{\"assertionId\":\"a1\",\"kind\":\"EQUALS\",\"expected\":\"10\",\"actual\":\"v0.getBalance()\",\"intent\":\"INTENDED\"},"
+                + "{\"assertionId\":\"a2\",\"kind\":\"TRUE\",\"actual\":\"v0.isActive()\",\"intent\":\"SPECIFICATION\"},"
+                + "{\"assertionId\":\"a3\",\"kind\":\"FALSE\",\"actual\":\"v0.isEmpty()\",\"intent\":\"REGRESSION\"},"
+                + "{\"assertionId\":\"a4\",\"kind\":\"TRUE\",\"actual\":\"v0.isReady()\",\"intent\":\"GUESS\"}"
+                + "]}";
+
+        LlmPostProcessingParseResult result = LlmPostProcessingResponseParser.parse(json, context());
+
+        assertFalse(result.isInfrastructureFailure());
+        assertEquals(4, result.getResponse().getAssertions().size());
+        assertEquals("INTENDED", result.getResponse().getAssertions().get(0).getIntent());
+        assertEquals("INTENDED", result.getResponse().getAssertions().get(1).getIntent());
+        assertEquals("INTENDED", result.getResponse().getAssertions().get(2).getIntent());
+        assertEquals("REGRESSION", result.getResponse().getAssertions().get(3).getIntent());
+        assertEquals(1, count(result, DiagnosticCode.UNSUPPORTED_KIND));
+    }
+
+    @Test
+    void parse_regressionModeStillRejectsIntendedIntentAndMissingDocumentationReason() {
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        String intentJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"NOT_NULL\",\"actual\":\"v0\",\"intent\":\"INTENDED\"}"
+                + "]}";
+
+        LlmPostProcessingParseResult intentResult = LlmPostProcessingResponseParser.parse(intentJson, context());
+
+        assertFalse(intentResult.isInfrastructureFailure());
+        assertTrue(intentResult.getResponse().getAssertions().isEmpty());
+        assertEquals(1, count(intentResult, DiagnosticCode.UNSUPPORTED_KIND));
+
+        String reasonJson = "{\"schemaVersion\":2,\"assertionDecision\":\"NO_SAFE_ORACLE\","
+                + "\"noAssertionReason\":\"MISSING_DOCUMENTATION\",\"assertions\":[]}";
+
+        LlmPostProcessingParseResult reasonResult = LlmPostProcessingResponseParser.parse(reasonJson, context());
+
+        assertFalse(reasonResult.isInfrastructureFailure());
+        assertEquals("NO_SAFE_ORACLE", reasonResult.getResponse().getAssertionDecision());
+        assertNull(reasonResult.getResponse().getNoAssertionReason());
+        assertEquals(1, count(reasonResult, DiagnosticCode.INVALID_FIELD));
+    }
+
+    @Test
+    void parse_intendedModeAcceptsMissingDocumentationNoAssertionReason() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        String json = "{\"schemaVersion\":2,\"assertionDecision\":\"NO_SAFE_ORACLE\","
+                + "\"noAssertionReason\":\"MISSING_DOCUMENTATION\",\"assertions\":[]}";
+
+        LlmPostProcessingParseResult result = LlmPostProcessingResponseParser.parse(json, context());
+
+        assertFalse(result.isInfrastructureFailure());
+        assertTrue(result.getDiagnostics().isEmpty());
+        assertEquals("NO_SAFE_ORACLE", result.getResponse().getAssertionDecision());
+        assertEquals("MISSING_DOCUMENTATION", result.getResponse().getNoAssertionReason());
     }
 
     private static LlmPostProcessingResponseParser.ParseContext context() {
