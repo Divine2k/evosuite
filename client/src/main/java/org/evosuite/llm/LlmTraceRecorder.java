@@ -472,7 +472,8 @@ public class LlmTraceRecorder {
             String content = message.getContent();
             if (content != null && (content.contains(LlmPostProcessingProtocol.OBSERVATIONS_TRUNCATED_MARKER)
                     || content.contains(LlmPostProcessingProtocol.CANDIDATES_TRUNCATED_MARKER)
-                    || content.contains(LlmPostProcessingProtocol.CALLABLE_TYPES_TRUNCATED_MARKER))) {
+                    || content.contains(LlmPostProcessingProtocol.CALLABLE_TYPES_TRUNCATED_MARKER)
+                    || content.contains(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER))) {
                 return true;
             }
         }

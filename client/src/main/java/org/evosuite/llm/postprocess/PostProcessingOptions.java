@@ -115,7 +115,8 @@ public final class PostProcessingOptions {
                         Properties.LLM_POSTPROCESSING_MAX_CALLABLE_CHARS,
                         Properties.LLM_POSTPROCESSING_MAX_COLLECTION_ELEMENTS,
                         Properties.LLM_POSTPROCESSING_MAX_COMMENT_CHARS,
-                        Properties.LLM_POSTPROCESSING_MAX_COMMENTS_PER_TEST),
+                        Properties.LLM_POSTPROCESSING_MAX_COMMENTS_PER_TEST,
+                        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS),
                 new AssertionPolicy(Properties.LLM_POSTPROCESSING_MAX_ASSERTIONS_PER_TEST,
                         Properties.LLM_POSTPROCESSING_MAX_CHAIN_DEPTH,
                         Properties.LLM_POSTPROCESSING_CALLABLE_POLICY,
@@ -285,21 +286,18 @@ public final class PostProcessingOptions {
         private final int collectionElements;
         private final int commentChars;
         private final int commentsPerTest;
+        private final int documentationChars;
 
-        /**
-         * Creates the limits on the context given to the model; negative values are treated as zero.
-         *
-         * @param observationChars the maximum number of characters per observation
-         * @param candidateFacts the maximum number of candidate facts
-         * @param candidateChars the maximum number of characters of candidate facts
-         * @param callableChars the maximum number of characters of the callable listing
-         * @param collectionElements the maximum number of collection elements shown
-         * @param commentChars the maximum number of characters per comment
-         * @param commentsPerTest the maximum number of comments per test
-         */
         public ContextLimits(int observationChars, int candidateFacts, int candidateChars,
                              int callableChars, int collectionElements,
                              int commentChars, int commentsPerTest) {
+            this(observationChars, candidateFacts, candidateChars, callableChars,
+                    collectionElements, commentChars, commentsPerTest, 0);
+        }
+
+        public ContextLimits(int observationChars, int candidateFacts, int candidateChars,
+                             int callableChars, int collectionElements,
+                             int commentChars, int commentsPerTest, int documentationChars) {
             this.observationChars = nonNegative(observationChars);
             this.candidateFacts = nonNegative(candidateFacts);
             this.candidateChars = nonNegative(candidateChars);
@@ -307,6 +305,7 @@ public final class PostProcessingOptions {
             this.collectionElements = nonNegative(collectionElements);
             this.commentChars = nonNegative(commentChars);
             this.commentsPerTest = nonNegative(commentsPerTest);
+            this.documentationChars = nonNegative(documentationChars);
         }
 
         public int observationChars() {
@@ -335,6 +334,10 @@ public final class PostProcessingOptions {
 
         public int commentsPerTest() {
             return commentsPerTest;
+        }
+
+        public int documentationChars() {
+            return documentationChars;
         }
     }
 

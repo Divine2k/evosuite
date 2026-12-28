@@ -45,6 +45,7 @@ class PostProcessingOptionsTest {
     private boolean originalExceptionOracleEnabled;
     private int originalCallTimeout;
     private int originalObservationChars;
+    private int originalDocumentationChars;
     private int originalMinimumFreeMemory;
     private String originalStaticAllowlist;
     private String originalSourceRoots;
@@ -62,6 +63,7 @@ class PostProcessingOptionsTest {
         originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
         originalCallTimeout = Properties.LLM_TIMEOUT_SECONDS;
         originalObservationChars = Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS;
+        originalDocumentationChars = Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS;
         originalMinimumFreeMemory = Properties.MIN_FREE_MEM;
         originalStaticAllowlist = Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST;
         originalSourceRoots = Properties.LLM_SOURCE_ROOTS;
@@ -80,6 +82,7 @@ class PostProcessingOptionsTest {
         Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
         Properties.LLM_TIMEOUT_SECONDS = originalCallTimeout;
         Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS = originalObservationChars;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = originalDocumentationChars;
         Properties.MIN_FREE_MEM = originalMinimumFreeMemory;
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = originalStaticAllowlist;
         Properties.LLM_SOURCE_ROOTS = originalSourceRoots;
@@ -92,6 +95,7 @@ class PostProcessingOptionsTest {
         Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
         Properties.LLM_TIMEOUT_SECONDS = 17;
         Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS = 321;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = 654;
         Properties.MIN_FREE_MEM = 1234;
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = " max, ,min,max ";
 
@@ -101,6 +105,7 @@ class PostProcessingOptionsTest {
         Properties.LLM_PROVIDER = Properties.LlmProvider.NONE;
         Properties.LLM_TIMEOUT_SECONDS = 0;
         Properties.LLM_POSTPROCESSING_MAX_OBSERVATION_CHARS = 1;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = 1;
         Properties.MIN_FREE_MEM = 1;
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = "changed";
 
@@ -109,6 +114,7 @@ class PostProcessingOptionsTest {
         assertEquals(17, options.callTimeoutSeconds());
         assertEquals(1234L, options.minimumFreeMemoryBytes());
         assertEquals(321, options.contextLimits().observationChars());
+        assertEquals(654, options.contextLimits().documentationChars());
         assertEquals(2, options.assertionPolicy().pureStaticAllowlist().size());
         assertTrue(options.assertionPolicy().pureStaticAllowlist().contains("max"));
         assertTrue(options.assertionPolicy().pureStaticAllowlist().contains("min"));
@@ -120,12 +126,16 @@ class PostProcessingOptionsTest {
                 -1, -2, null, false, -3, -4, -5, null, false, null,
                 -6, -7, -8, -9, -10, -11);
         PostProcessingOptions.ContextLimits limits = new PostProcessingOptions.ContextLimits(
+                -1, -2, -3, -4, -5, -6, -7, -8);
+        PostProcessingOptions.ContextLimits legacyLimits = new PostProcessingOptions.ContextLimits(
                 -1, -2, -3, -4, -5, -6, -7);
 
         assertEquals(0, policy.maxAssertions());
         assertEquals(0, policy.maxExpressionNodes());
         assertEquals(0, policy.compileTimeoutMs());
         assertEquals(0, limits.observationChars());
+        assertEquals(0, limits.documentationChars());
+        assertEquals(0, legacyLimits.documentationChars());
         assertFalse(policy.allowChainedCalls());
     }
 
@@ -223,6 +233,7 @@ class PostProcessingOptionsTest {
         Properties.getInstance().setValue("include_method_comments", "true");
         Properties.getInstance().setValue("include_runtime_evidence", "true");
         Properties.getInstance().setValue("exception_oracle_enabled", "true");
+        Properties.getInstance().setValue("llm_postprocessing_max_documentation_chars", "4321");
 
         PostProcessingOptions options = PostProcessingOptions.fromProperties();
 
@@ -232,6 +243,7 @@ class PostProcessingOptionsTest {
         assertTrue(options.evidencePolicy().includeMethodComments());
         assertTrue(options.evidencePolicy().includeRuntimeEvidence());
         assertTrue(options.exceptionOracleEnabled());
+        assertEquals(4321, options.contextLimits().documentationChars());
 
         assertThrows(IllegalArgumentException.class,
                 () -> Properties.getInstance().setValue("oracle_mode", "invalid_mode"));

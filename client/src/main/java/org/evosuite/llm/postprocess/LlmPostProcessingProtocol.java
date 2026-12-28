@@ -31,6 +31,7 @@ public final class LlmPostProcessingProtocol {
     public static final String OBSERVATIONS_TRUNCATED_MARKER = "truncated=true";
     public static final String CALLABLE_TYPES_TRUNCATED_MARKER = "truncatedCallableTypes=";
     public static final String CANDIDATES_TRUNCATED_MARKER = "truncatedCandidates=";
+    public static final String DOCUMENTATION_TRUNCATED_MARKER = "truncatedDocumentation=true";
 
     private LlmPostProcessingProtocol() {
         // Utility class.

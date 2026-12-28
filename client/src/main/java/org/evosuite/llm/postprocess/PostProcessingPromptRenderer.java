@@ -23,18 +23,20 @@ import org.evosuite.Properties;
 import org.evosuite.llm.LlmMessage;
 import org.evosuite.llm.prompt.PromptResult;
 import org.evosuite.llm.prompt.SystemPromptProvider;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Renders the sole fresh-request protocol.
- */
 final class PostProcessingPromptRenderer {
+
+    private static final Logger logger = LoggerFactory.getLogger(PostProcessingPromptRenderer.class);
 
     private PostProcessingPromptRenderer() {
         // Utility class.
@@ -189,6 +191,20 @@ final class PostProcessingPromptRenderer {
         }
         TestDocumentationExtractor.TestDocumentationResult documentation = context.getDocumentation();
         PostProcessingOptions.EvidencePolicy policy = options == null ? null : options.evidencePolicy();
+        String full = renderFullDocumentation(documentation, policy);
+        if (full.isEmpty()) {
+            return "none\n";
+        }
+        int maxChars = options == null ? 0 : options.contextLimits().documentationChars();
+        if (maxChars <= 0 || full.length() <= maxChars) {
+            return full;
+        }
+        return renderCappedDocumentation(documentation, policy, full, maxChars);
+    }
+
+    private static String renderFullDocumentation(
+            TestDocumentationExtractor.TestDocumentationResult documentation,
+            PostProcessingOptions.EvidencePolicy policy) {
         boolean includeClassJavadoc = policy == null || policy.includeClassJavadoc();
         StringBuilder builder = new StringBuilder();
         Set<String> emittedClassDocs = new LinkedHashSet<>();
@@ -208,14 +224,7 @@ final class PostProcessingPromptRenderer {
             JavaSourceDocumentationExtractor.MemberDocumentation docs = policy == null
                     ? entry.documentation()
                     : entry.documentation().filtered(policy);
-            builder.append(entry.statementId());
-            if (!entry.declaringClassName().isEmpty()) {
-                builder.append(" [").append(entry.declaringClassName()).append(']');
-            }
-            if (!entry.memberSignature().isEmpty()) {
-                builder.append(' ').append(entry.memberSignature());
-            }
-            builder.append('\n');
+            builder.append(formatStatementHeader(entry));
 
             boolean emittedClassForEntry = false;
             if (docs.classJavadoc().isPresent()) {
@@ -235,62 +244,526 @@ final class PostProcessingPromptRenderer {
                 appendIndentedList(builder, "bodyComments", docs.bodyComments());
             }
             if (!docs.hasAnyDocumentation()) {
-                builder.append("  documentation: none");
-                if (entry.reasonCode() != null) {
-                    builder.append(" (reason=").append(entry.reasonCode().name()).append(')');
-                }
-                builder.append('\n');
+                builder.append(formatMissingDocumentationLine(entry.reasonCode()));
             } else if (!docs.hasMemberDocumentation() && !emittedClassForEntry) {
-                builder.append("  memberDocumentation: none");
-                if (!entry.declaringClassName().isEmpty()) {
-                    builder.append(" (see classJavadoc for ").append(entry.declaringClassName()).append(')');
-                }
-                builder.append('\n');
+                builder.append(formatMemberDocNoneLine(entry.declaringClassName()));
             }
         }
-        return builder.length() == 0 ? "none\n" : builder.toString();
+        return builder.toString();
     }
 
-    private static void appendIndentedBlock(StringBuilder builder, String label, String text) {
+    private static String renderCappedDocumentation(
+            TestDocumentationExtractor.TestDocumentationResult documentation,
+            PostProcessingOptions.EvidencePolicy policy,
+            String full,
+            int maxChars) {
+        String markerLine = LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER + "\n";
+        if (maxChars < markerLine.length()) {
+            String truncated = full.substring(0, maxChars);
+            logger.debug("Truncated documentation section from {} to {} chars (limit={})",
+                    full.length(), truncated.length(), maxChars);
+            return truncated;
+        }
+        int remaining = maxChars - markerLine.length();
+        boolean includeClassJavadoc = policy == null || policy.includeClassJavadoc();
+        String targetClass = nullToEmpty(documentation.targetClass()).trim();
+        String cutClassHeader = !targetClass.isEmpty() ? "Class " + targetClass + ":\n" : "Class:\n";
+        String cutClassJavadoc = "";
+        Set<String> dedupClassKeys = new LinkedHashSet<>();
+        if (includeClassJavadoc && documentation.cutClassJavadoc().isPresent()) {
+            cutClassJavadoc = normalizeBlockText(documentation.cutClassJavadoc().get());
+            if (!cutClassJavadoc.isEmpty() && !targetClass.isEmpty()) {
+                dedupClassKeys.add(targetClass);
+            }
+        }
+
+        List<DocumentationSlot> slots = new ArrayList<>();
+        List<DocumentationSlot> cutMemberSlots = new ArrayList<>();
+        List<DocumentationSlot> otherMemberSlots = new ArrayList<>();
+        int index = 0;
+        for (TestDocumentationExtractor.StatementDocumentation entry : documentation.entries()) {
+            JavaSourceDocumentationExtractor.MemberDocumentation docs = policy == null
+                    ? entry.documentation()
+                    : entry.documentation().filtered(policy);
+            String entryClassJavadoc = "";
+            if (docs.classJavadoc().isPresent()) {
+                String classKey = entry.declaringClassName();
+                if (classKey.isEmpty() || dedupClassKeys.add(classKey)) {
+                    entryClassJavadoc = normalizeBlockText(docs.classJavadoc().get());
+                }
+            }
+            String memberJavadoc = docs.memberJavadoc().isPresent()
+                    ? normalizeBlockText(docs.memberJavadoc().get())
+                    : "";
+            List<String> attachedComments = normalizeCommentItems(docs.attachedComments());
+            List<String> bodyComments = normalizeCommentItems(docs.bodyComments());
+            boolean isCutMember = !targetClass.isEmpty() && targetClass.equals(entry.declaringClassName());
+            DocumentationSlot slot = new DocumentationSlot(
+                    index++,
+                    formatStatementHeader(entry),
+                    entry.declaringClassName(),
+                    entry.reasonCode(),
+                    isCutMember,
+                    docs.hasAnyDocumentation(),
+                    docs.hasMemberDocumentation(),
+                    entryClassJavadoc,
+                    memberJavadoc,
+                    attachedComments,
+                    bodyComments);
+            slots.add(slot);
+            if (!memberJavadoc.isEmpty()) {
+                if (isCutMember) {
+                    cutMemberSlots.add(slot);
+                } else {
+                    otherMemberSlots.add(slot);
+                }
+            }
+        }
+
+        remaining = allocateMemberJavadocs(cutMemberSlots, remaining);
+        remaining = allocateMemberJavadocs(otherMemberSlots, remaining);
+
+        String keptCutClassJavadoc = "";
+        Set<String> emittedClassKeys = new LinkedHashSet<>();
+        if (!cutClassJavadoc.isEmpty() && remaining > cutClassHeader.length()) {
+            String fitted = fitIndentedBlock("classJavadoc", cutClassJavadoc, remaining - cutClassHeader.length());
+            if (!fitted.isEmpty()) {
+                keptCutClassJavadoc = fitted;
+                remaining -= cutClassHeader.length() + fitted.length();
+                if (!targetClass.isEmpty()) {
+                    emittedClassKeys.add(targetClass);
+                }
+            }
+        }
+        for (DocumentationSlot slot : slots) {
+            if (slot.entryClassJavadoc.isEmpty() || remaining <= 0) {
+                continue;
+            }
+            int headerCost = slot.headerIncluded ? 0 : slot.headerLine.length();
+            if (remaining <= headerCost) {
+                continue;
+            }
+            String fitted = fitIndentedBlock("classJavadoc", slot.entryClassJavadoc, remaining - headerCost);
+            if (!fitted.isEmpty()) {
+                slot.headerIncluded = true;
+                slot.keptClassJavadoc = fitted;
+                remaining -= headerCost + fitted.length();
+                if (!slot.declaringClassName.isEmpty()) {
+                    emittedClassKeys.add(slot.declaringClassName);
+                }
+            }
+        }
+
+        for (DocumentationSlot slot : slots) {
+            if (!slot.headerIncluded && slot.headerLine.length() <= remaining) {
+                slot.headerIncluded = true;
+                remaining -= slot.headerLine.length();
+            }
+        }
+
+        remaining = allocateComments(slots, true, true, remaining);
+        remaining = allocateComments(slots, false, true, remaining);
+        remaining = allocateComments(slots, true, false, remaining);
+        remaining = allocateComments(slots, false, false, remaining);
+
+        for (DocumentationSlot slot : slots) {
+            if (slot.headerIncluded && !slot.hasAnyDocumentation) {
+                String noneLine = formatMissingDocumentationLine(slot.reasonCode);
+                if (noneLine.length() <= remaining) {
+                    slot.keptFallbackLine = noneLine;
+                    remaining -= noneLine.length();
+                }
+            }
+        }
+
+        for (DocumentationSlot slot : slots) {
+            if (slot.headerIncluded
+                    && slot.hasAnyDocumentation
+                    && !slot.hasMemberDocumentation
+                    && slot.keptClassJavadoc.isEmpty()
+                    && (slot.declaringClassName.isEmpty() || emittedClassKeys.contains(slot.declaringClassName))) {
+                String refLine = formatMemberDocNoneLine(slot.declaringClassName);
+                if (refLine.length() <= remaining) {
+                    slot.keptFallbackLine = refLine;
+                    remaining -= refLine.length();
+                }
+            }
+        }
+
+        StringBuilder builder = new StringBuilder(maxChars);
+        if (!keptCutClassJavadoc.isEmpty()) {
+            builder.append(cutClassHeader).append(keptCutClassJavadoc);
+        }
+        for (DocumentationSlot slot : slots) {
+            if (!slot.headerIncluded) {
+                continue;
+            }
+            builder.append(slot.headerLine);
+            builder.append(slot.keptClassJavadoc);
+            builder.append(slot.keptMemberJavadoc);
+            builder.append(slot.keptAttachedComments);
+            builder.append(slot.keptBodyComments);
+            builder.append(slot.keptFallbackLine);
+        }
+        builder.append(markerLine);
+        String result = builder.toString();
+        logger.debug("Truncated documentation section from {} to {} chars (limit={})",
+                full.length(), result.length(), maxChars);
+        return result;
+    }
+
+    private static int allocateMemberJavadocs(List<DocumentationSlot> group, int remaining) {
+        if (group.isEmpty() || remaining <= 0) {
+            return remaining;
+        }
+        List<DocumentationSlot> active = new ArrayList<>(group);
+        active.sort(Comparator
+                .comparingInt((DocumentationSlot slot) -> slot.headerLine.length()
+                        + formatIndentedBlock("memberJavadoc", slot.memberJavadoc).length())
+                .thenComparingInt(slot -> slot.index));
+        int index = 0;
+        while (index < active.size() && remaining > 0) {
+            DocumentationSlot slot = active.get(index);
+            if (!canFitMemberJavadoc(slot, remaining)) {
+                index++;
+                continue;
+            }
+            int left = active.size() - index;
+            int share = remaining / left;
+            while (left > 1 && !canFitMemberJavadoc(slot, share)) {
+                active.remove(active.size() - 1);
+                left = active.size() - index;
+                share = remaining / left;
+            }
+            String fullBlock = formatIndentedBlock("memberJavadoc", slot.memberJavadoc);
+            int fullCost = slot.headerLine.length() + fullBlock.length();
+            if (fullCost <= share) {
+                slot.headerIncluded = true;
+                slot.keptMemberJavadoc = fullBlock;
+                remaining -= fullCost;
+            } else {
+                String fitted = fitIndentedBlock("memberJavadoc", slot.memberJavadoc,
+                        share - slot.headerLine.length());
+                if (!fitted.isEmpty()) {
+                    slot.headerIncluded = true;
+                    slot.keptMemberJavadoc = fitted;
+                    remaining -= slot.headerLine.length() + fitted.length();
+                }
+            }
+            index++;
+        }
+        return remaining;
+    }
+
+    private static boolean canFitMemberJavadoc(DocumentationSlot slot, int budget) {
+        if (budget <= slot.headerLine.length()) {
+            return false;
+        }
+        return !fitIndentedBlock("memberJavadoc", slot.memberJavadoc,
+                budget - slot.headerLine.length()).isEmpty();
+    }
+
+    private static int allocateComments(List<DocumentationSlot> slots,
+                                        boolean cutOnly,
+                                        boolean attached,
+                                        int remaining) {
+        String label = attached ? "attachedComments" : "bodyComments";
+        for (DocumentationSlot slot : slots) {
+            if (remaining <= 0) {
+                break;
+            }
+            if (slot.isCutMember != cutOnly) {
+                continue;
+            }
+            List<String> comments = attached ? slot.attachedComments : slot.bodyComments;
+            if (comments.isEmpty()) {
+                continue;
+            }
+            int headerCost = slot.headerIncluded ? 0 : slot.headerLine.length();
+            if (remaining <= headerCost) {
+                continue;
+            }
+            String fitted = fitIndentedList(label, comments, remaining - headerCost);
+            if (!fitted.isEmpty()) {
+                slot.headerIncluded = true;
+                if (attached) {
+                    slot.keptAttachedComments = fitted;
+                } else {
+                    slot.keptBodyComments = fitted;
+                }
+                remaining -= headerCost + fitted.length();
+            }
+        }
+        return remaining;
+    }
+
+    private static String formatStatementHeader(TestDocumentationExtractor.StatementDocumentation entry) {
+        StringBuilder builder = new StringBuilder();
+        builder.append(entry.statementId());
+        if (!entry.declaringClassName().isEmpty()) {
+            builder.append(" [").append(entry.declaringClassName()).append(']');
+        }
+        if (!entry.memberSignature().isEmpty()) {
+            builder.append(' ').append(entry.memberSignature());
+        }
+        builder.append('\n');
+        return builder.toString();
+    }
+
+    private static String formatMissingDocumentationLine(
+            TestDocumentationExtractor.ExtractionReasonCode reasonCode) {
+        StringBuilder builder = new StringBuilder("  documentation: none");
+        if (reasonCode != null) {
+            builder.append(" (reason=").append(reasonCode.name()).append(')');
+        }
+        builder.append('\n');
+        return builder.toString();
+    }
+
+    private static String formatMemberDocNoneLine(String declaringClassName) {
+        StringBuilder builder = new StringBuilder("  memberDocumentation: none");
+        if (declaringClassName != null && !declaringClassName.isEmpty()) {
+            builder.append(" (see classJavadoc for ").append(declaringClassName).append(')');
+        }
+        builder.append('\n');
+        return builder.toString();
+    }
+
+    private static String normalizeBlockText(String text) {
         if (text == null) {
-            return;
+            return "";
         }
-        String normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim();
+        return text.replace("\r\n", "\n").replace('\r', '\n').trim();
+    }
+
+    private static List<String> normalizeCommentItems(List<String> items) {
+        List<String> normalizedItems = new ArrayList<>();
+        if (items == null) {
+            return normalizedItems;
+        }
+        for (String item : items) {
+            String normalized = normalizeBlockText(item);
+            if (!normalized.isEmpty()) {
+                normalizedItems.add(normalized);
+            }
+        }
+        return normalizedItems;
+    }
+
+    private static String formatIndentedBlock(String label, String text) {
+        String normalized = normalizeBlockText(text);
         if (normalized.isEmpty()) {
-            return;
+            return "";
         }
+        StringBuilder builder = new StringBuilder();
         if (normalized.indexOf('\n') < 0) {
             builder.append("  ").append(label).append(": ").append(normalized).append('\n');
-            return;
+            return builder.toString();
         }
         builder.append("  ").append(label).append(":\n");
         String[] lines = normalized.split("\n", -1);
         for (String line : lines) {
             builder.append("    ").append(line).append('\n');
         }
+        return builder.toString();
+    }
+
+    private static String fitIndentedBlock(String label, String normalizedText, int maxChars) {
+        String full = formatIndentedBlock(label, normalizedText);
+        if (full.isEmpty() || maxChars <= 0) {
+            return "";
+        }
+        if (full.length() <= maxChars) {
+            return full;
+        }
+        if (normalizedText.indexOf('\n') < 0) {
+            String prefix = "  " + label + ": ";
+            int available = maxChars - prefix.length() - 4;
+            if (available < 1) {
+                return "";
+            }
+            String clipped = clipText(normalizedText, available);
+            if (clipped.isEmpty()) {
+                return "";
+            }
+            return prefix + clipped + "...\n";
+        }
+        String header = "  " + label + ":\n";
+        if (maxChars <= header.length() + 8) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(header);
+        int used = header.length();
+        boolean addedAnyLine = false;
+        String[] lines = normalizedText.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String renderedLine = "    " + line + "\n";
+            boolean isLast = i == lines.length - 1;
+            if (!isLast && used + renderedLine.length() + 8 <= maxChars) {
+                out.append(renderedLine);
+                used += renderedLine.length();
+                addedAnyLine = true;
+            } else {
+                int available = maxChars - used - 8;
+                if (available >= 1) {
+                    String clipped = clipText(line, available);
+                    if (!clipped.isEmpty()) {
+                        out.append("    ").append(clipped).append("...\n");
+                        return out.toString();
+                    }
+                }
+                if (addedAnyLine) {
+                    out.append("    ...\n");
+                    return out.toString();
+                }
+                return "";
+            }
+        }
+        return out.toString();
+    }
+
+    private static String formatIndentedList(String label, List<String> normalizedItems) {
+        if (normalizedItems.isEmpty()) {
+            return "";
+        }
+        StringBuilder builder = new StringBuilder();
+        builder.append("  ").append(label).append(":\n");
+        for (String item : normalizedItems) {
+            builder.append(formatListItem(item));
+        }
+        return builder.toString();
+    }
+
+    private static String formatListItem(String item) {
+        StringBuilder builder = new StringBuilder();
+        String[] lines = item.split("\n", -1);
+        builder.append("    - ").append(lines[0]).append('\n');
+        for (int i = 1; i < lines.length; i++) {
+            builder.append("      ").append(lines[i]).append('\n');
+        }
+        return builder.toString();
+    }
+
+    private static String fitIndentedList(String label, List<String> normalizedItems, int maxChars) {
+        String full = formatIndentedList(label, normalizedItems);
+        if (full.isEmpty() || maxChars <= 0) {
+            return "";
+        }
+        if (full.length() <= maxChars) {
+            return full;
+        }
+        String header = "  " + label + ":\n";
+        int used = header.length();
+        if (used >= maxChars) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(header);
+        boolean addedAny = false;
+        for (String item : normalizedItems) {
+            String renderedItem = formatListItem(item);
+            if (used + renderedItem.length() <= maxChars) {
+                out.append(renderedItem);
+                used += renderedItem.length();
+                addedAny = true;
+            } else {
+                int available = maxChars - used - 10;
+                if (available >= 1) {
+                    int newline = item.indexOf('\n');
+                    String firstLine = newline >= 0 ? item.substring(0, newline) : item;
+                    String clipped = clipText(firstLine, available);
+                    if (!clipped.isEmpty()) {
+                        out.append("    - ").append(clipped).append("...\n");
+                        addedAny = true;
+                    }
+                }
+                break;
+            }
+        }
+        return addedAny ? out.toString() : "";
+    }
+
+    private static String clipText(String text, int maxLen) {
+        if (text == null || maxLen <= 0) {
+            return "";
+        }
+        if (text.length() <= maxLen) {
+            return trimRight(text);
+        }
+        String slice = text.substring(0, maxLen);
+        int lastSpace = -1;
+        for (int i = slice.length() - 1; i >= 0; i--) {
+            if (Character.isWhitespace(slice.charAt(i))) {
+                lastSpace = i;
+                break;
+            }
+        }
+        if (lastSpace >= maxLen / 2) {
+            String wordBoundary = trimRight(slice.substring(0, lastSpace));
+            if (!wordBoundary.isEmpty()) {
+                return wordBoundary;
+            }
+        }
+        return trimRight(slice);
+    }
+
+    private static String trimRight(String text) {
+        int end = text.length();
+        while (end > 0 && Character.isWhitespace(text.charAt(end - 1))) {
+            end--;
+        }
+        return text.substring(0, end);
+    }
+
+    private static void appendIndentedBlock(StringBuilder builder, String label, String text) {
+        builder.append(formatIndentedBlock(label, text));
     }
 
     private static void appendIndentedList(StringBuilder builder, String label, List<String> items) {
-        List<String> normalizedItems = new ArrayList<>();
-        for (String item : items) {
-            if (item == null) {
-                continue;
-            }
-            String normalized = item.replace("\r\n", "\n").replace('\r', '\n').trim();
-            if (!normalized.isEmpty()) {
-                normalizedItems.add(normalized);
-            }
-        }
-        if (normalizedItems.isEmpty()) {
-            return;
-        }
-        builder.append("  ").append(label).append(":\n");
-        for (String item : normalizedItems) {
-            String[] lines = item.split("\n", -1);
-            builder.append("    - ").append(lines[0]).append('\n');
-            for (int i = 1; i < lines.length; i++) {
-                builder.append("      ").append(lines[i]).append('\n');
-            }
+        builder.append(formatIndentedList(label, normalizeCommentItems(items)));
+    }
+
+    private static final class DocumentationSlot {
+        private final int index;
+        private final String headerLine;
+        private final String declaringClassName;
+        private final TestDocumentationExtractor.ExtractionReasonCode reasonCode;
+        private final boolean isCutMember;
+        private final boolean hasAnyDocumentation;
+        private final boolean hasMemberDocumentation;
+        private final String entryClassJavadoc;
+        private final String memberJavadoc;
+        private final List<String> attachedComments;
+        private final List<String> bodyComments;
+        private boolean headerIncluded;
+        private String keptClassJavadoc = "";
+        private String keptMemberJavadoc = "";
+        private String keptAttachedComments = "";
+        private String keptBodyComments = "";
+        private String keptFallbackLine = "";
+
+        private DocumentationSlot(int index,
+                                  String headerLine,
+                                  String declaringClassName,
+                                  TestDocumentationExtractor.ExtractionReasonCode reasonCode,
+                                  boolean isCutMember,
+                                  boolean hasAnyDocumentation,
+                                  boolean hasMemberDocumentation,
+                                  String entryClassJavadoc,
+                                  String memberJavadoc,
+                                  List<String> attachedComments,
+                                  List<String> bodyComments) {
+            this.index = index;
+            this.headerLine = headerLine;
+            this.declaringClassName = declaringClassName;
+            this.reasonCode = reasonCode;
+            this.isCutMember = isCutMember;
+            this.hasAnyDocumentation = hasAnyDocumentation;
+            this.hasMemberDocumentation = hasMemberDocumentation;
+            this.entryClassJavadoc = entryClassJavadoc;
+            this.memberJavadoc = memberJavadoc;
+            this.attachedComments = attachedComments;
+            this.bodyComments = bodyComments;
         }
     }
 

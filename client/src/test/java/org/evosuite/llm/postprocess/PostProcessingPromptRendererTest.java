@@ -60,6 +60,7 @@ class PostProcessingPromptRendererTest {
     private boolean originalIncludeMethodJavadoc;
     private boolean originalIncludeMethodComments;
     private boolean originalIncludeRuntimeEvidence;
+    private int originalMaxDocumentationChars;
     private String originalTargetClass;
 
     @BeforeEach
@@ -74,6 +75,7 @@ class PostProcessingPromptRendererTest {
         originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
         originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
         originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+        originalMaxDocumentationChars = Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS;
         originalTargetClass = Properties.TARGET_CLASS;
     }
 
@@ -89,6 +91,7 @@ class PostProcessingPromptRendererTest {
         Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
         Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
         Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = originalMaxDocumentationChars;
         Properties.TARGET_CLASS = originalTargetClass;
     }
 
@@ -377,6 +380,378 @@ class PostProcessingPromptRendererTest {
         assertTrue(userPrompt.contains("Assertion intent is optional and defaults to INTENDED."));
         assertTrue(userPrompt.contains("choose noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, MISSING_DOCUMENTATION, OTHER."));
         assertFalse(userPrompt.contains("do not infer specification-expected behavior"));
+    }
+
+    @Test
+    void documentationText_doesNotTruncateWhenWithinLimitOrUnlimited() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = 0;
+        PostProcessingOptions unlimitedOptions = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(unlimitedOptions);
+        String unlimited = PostProcessingPromptRenderer.documentationText(context, unlimitedOptions);
+        assertFalse(unlimited.contains(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER));
+
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = unlimited.length();
+        PostProcessingOptions exactOptions = PostProcessingOptions.fromProperties();
+        String exact = PostProcessingPromptRenderer.documentationText(context, exactOptions);
+        assertEquals(unlimited, exact);
+        assertFalse(exact.contains(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER));
+    }
+
+    @Test
+    void documentationText_keepsMemberJavadocAheadOfOversizedClassJavadocAndComments() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        String longClassDoc = repeatText("Detailed class specification sentence. ", 40);
+        String attachedComment = "Attached comment explaining an edge case.";
+        String bodyComment = repeatText("Body comment detail. ", 20);
+        MemberDocumentation memberDocs = new MemberDocumentation(
+                longClassDoc,
+                "Returns the sum of both non-negative operands.",
+                Collections.singletonList(attachedComment),
+                Collections.singletonList(bodyComment));
+        StatementDocumentation entry = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.compute(int)->Object",
+                ExtractionReasonCode.DOCUMENTED,
+                memberDocs,
+                null,
+                "");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Calculator",
+                longClassDoc,
+                ExtractionReasonCode.DOCUMENTED,
+                "",
+                Collections.singletonList(entry),
+                DocumentationCoverageOutcome.FULL_DOCUMENTATION);
+
+        int cap = 320;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = cap;
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildContextWithDocumentation(documentation, options);
+
+        String rendered = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertTrue(rendered.length() <= cap, "length=" + rendered.length());
+        assertTrue(rendered.endsWith(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER + "\n"), rendered);
+        assertTrue(rendered.contains("memberJavadoc: Returns the sum of both non-negative operands."), rendered);
+        assertTrue(rendered.contains("Class org.example.Calculator:\n  classJavadoc: Detailed class"), rendered);
+        assertFalse(rendered.contains(attachedComment), rendered);
+        assertFalse(rendered.contains("bodyComments:"), rendered);
+    }
+
+    @Test
+    void documentationText_dropsBodyCommentsBeforeAttachedCommentsWhenClassAndMemberFit() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        String attachedComment = "Important precondition comment.";
+        String longBodyComment = repeatText("Verbose internal body note. ", 25);
+        MemberDocumentation memberDocs = new MemberDocumentation(
+                "Short class doc.",
+                "Short member doc.",
+                Collections.singletonList(attachedComment),
+                Collections.singletonList(longBodyComment));
+        StatementDocumentation entry = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.compute(int)->Object",
+                ExtractionReasonCode.DOCUMENTED,
+                memberDocs,
+                null,
+                "");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Calculator",
+                "Short class doc.",
+                ExtractionReasonCode.DOCUMENTED,
+                "",
+                Collections.singletonList(entry),
+                DocumentationCoverageOutcome.FULL_DOCUMENTATION);
+
+        int cap = 260;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = cap;
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildContextWithDocumentation(documentation, options);
+
+        String rendered = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertTrue(rendered.length() <= cap, "length=" + rendered.length());
+        assertTrue(rendered.endsWith(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER + "\n"), rendered);
+        assertTrue(rendered.contains("classJavadoc: Short class doc."), rendered);
+        assertTrue(rendered.contains("memberJavadoc: Short member doc."), rendered);
+        assertTrue(rendered.contains("attachedComments:\n    - " + attachedComment), rendered);
+        assertFalse(rendered.contains("bodyComments:"), rendered);
+    }
+
+    @Test
+    void documentationText_sharesMemberJavadocBudgetAcrossMultipleCutCallsAndOmitsDanglingClassRef()
+            throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        String longClassDoc = repeatText("Class overview text. ", 30);
+        String longFirstMethodDoc = repeatText("First method contract clause. ", 25);
+        MemberDocumentation firstDocs = new MemberDocumentation(
+                longClassDoc,
+                longFirstMethodDoc,
+                Collections.emptyList(),
+                Collections.emptyList());
+        MemberDocumentation secondDocs = new MemberDocumentation(
+                longClassDoc,
+                "Second method returns zero.",
+                Collections.emptyList(),
+                Collections.emptyList());
+        MemberDocumentation classOnlyDocs = new MemberDocumentation(
+                longClassDoc,
+                null,
+                Collections.emptyList(),
+                Collections.emptyList());
+        StatementDocumentation s0 = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.first()->int",
+                ExtractionReasonCode.DOCUMENTED,
+                firstDocs,
+                null,
+                "");
+        StatementDocumentation s1 = new StatementDocumentation(
+                "s1",
+                1,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.second()->int",
+                ExtractionReasonCode.DOCUMENTED,
+                secondDocs,
+                null,
+                "");
+        StatementDocumentation s2 = new StatementDocumentation(
+                "s2",
+                2,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.third()->int",
+                ExtractionReasonCode.CLASS_JAVADOC_ONLY,
+                classOnlyDocs,
+                null,
+                "");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Calculator",
+                longClassDoc,
+                ExtractionReasonCode.DOCUMENTED,
+                "",
+                Arrays.asList(s0, s1, s2),
+                DocumentationCoverageOutcome.PARTIAL_DOCUMENTATION);
+
+        int cap = 300;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = cap;
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildContextWithDocumentation(documentation, options);
+
+        String rendered = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertTrue(rendered.length() <= cap, "length=" + rendered.length());
+        assertTrue(rendered.endsWith(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER + "\n"), rendered);
+        assertTrue(rendered.contains("s0 [org.example.Calculator] Calculator.first()->int"), rendered);
+        assertTrue(rendered.contains("memberJavadoc: First method contract"), rendered);
+        assertTrue(rendered.contains("s1 [org.example.Calculator] Calculator.second()->int"), rendered);
+        assertTrue(rendered.contains("memberJavadoc: Second method returns zero."), rendered);
+        assertFalse(rendered.contains("Class org.example.Calculator:"), rendered);
+        assertFalse(rendered.contains("see classJavadoc for org.example.Calculator"), rendered);
+    }
+
+    @Test
+    void documentationText_respectsVerySmallCapWithoutThrowing() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = 12;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+
+        String rendered = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertEquals(12, rendered.length());
+    }
+
+    @Test
+    void documentationText_keepsRealCommentsAheadOfMissingDocumentationLines() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        MemberDocumentation commentedDocs = new MemberDocumentation(
+                null,
+                "Short doc.",
+                Collections.singletonList("Preserve rounding."),
+                Collections.emptyList());
+        StatementDocumentation s0 = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.run()->int",
+                ExtractionReasonCode.DOCUMENTED,
+                commentedDocs,
+                null,
+                "");
+        StatementDocumentation s1 = new StatementDocumentation(
+                "s1",
+                1,
+                "java.lang.String",
+                MemberKind.METHOD,
+                "String.trim()->String",
+                ExtractionReasonCode.EXTERNAL_CLASS,
+                MemberDocumentation.empty(),
+                null,
+                "External");
+        StatementDocumentation s2 = new StatementDocumentation(
+                "s2",
+                2,
+                "java.lang.String",
+                MemberKind.METHOD,
+                "String.length()->int",
+                ExtractionReasonCode.EXTERNAL_CLASS,
+                MemberDocumentation.empty(),
+                null,
+                "External");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Calculator",
+                null,
+                ExtractionReasonCode.NO_DOCUMENTATION,
+                "",
+                Arrays.asList(s0, s1, s2),
+                DocumentationCoverageOutcome.PARTIAL_DOCUMENTATION);
+
+        int cap = 260;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = cap;
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildContextWithDocumentation(documentation, options);
+
+        String rendered = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertTrue(rendered.length() <= cap, "length=" + rendered.length());
+        assertTrue(rendered.endsWith(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER + "\n"), rendered);
+        assertTrue(rendered.contains("memberJavadoc: Short doc."), rendered);
+        assertTrue(rendered.contains("attachedComments:\n    - Preserve rounding."), rendered);
+        assertFalse(rendered.contains("documentation: none (reason=EXTERNAL_CLASS)"), rendered);
+    }
+
+    @Test
+    void documentationText_keepsShortEarlyMemberJavadocWhenTightBudgetCannotSplitAcrossLongerCall()
+            throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        MemberDocumentation shortDocs = new MemberDocumentation(
+                null,
+                "Short doc",
+                Collections.emptyList(),
+                Collections.emptyList());
+        MemberDocumentation longDocs = new MemberDocumentation(
+                null,
+                repeatText("Long contract details. ", 15),
+                Collections.emptyList(),
+                Collections.emptyList());
+        StatementDocumentation s0 = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.alpha()->int",
+                ExtractionReasonCode.DOCUMENTED,
+                shortDocs,
+                null,
+                "");
+        StatementDocumentation s1 = new StatementDocumentation(
+                "s1",
+                1,
+                "org.example.Calculator",
+                MemberKind.METHOD,
+                "Calculator.omega()->int",
+                ExtractionReasonCode.DOCUMENTED,
+                longDocs,
+                null,
+                "");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Calculator",
+                null,
+                ExtractionReasonCode.NO_DOCUMENTATION,
+                "",
+                Arrays.asList(s0, s1),
+                DocumentationCoverageOutcome.FULL_DOCUMENTATION);
+
+        int cap = 128;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = cap;
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildContextWithDocumentation(documentation, options);
+
+        String rendered = PostProcessingPromptRenderer.documentationText(context, options);
+
+        assertTrue(rendered.length() <= cap, "length=" + rendered.length());
+        assertTrue(rendered.endsWith(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER + "\n"), rendered);
+        assertTrue(rendered.contains("s0 [org.example.Calculator] Calculator.alpha()->int"), rendered);
+        assertTrue(rendered.contains("memberJavadoc: Short doc"), rendered);
+        assertFalse(rendered.contains("Long contract details"), rendered);
+    }
+
+    private static OracleContext buildContextWithDocumentation(
+            TestDocumentationResult documentation,
+            PostProcessingOptions options) throws Exception {
+        DefaultTestCase test = new DefaultTestCase();
+        MethodStatement statement = new MethodStatement(
+                test,
+                new GenericMethod(
+                        PromptRuntimeTypeFixture.class.getMethod("compute"),
+                        PromptRuntimeTypeFixture.class),
+                null,
+                Collections.emptyList());
+        test.addStatement(statement);
+        return OracleContext.from(test, null, Collections.emptyList(), documentation, options);
+    }
+
+    private static String repeatText(String unit, int count) {
+        StringBuilder builder = new StringBuilder(unit.length() * count);
+        for (int i = 0; i < count; i++) {
+            builder.append(unit);
+        }
+        return builder.toString();
     }
 
     private static OracleContext buildIntendedOracleContext(PostProcessingOptions options)

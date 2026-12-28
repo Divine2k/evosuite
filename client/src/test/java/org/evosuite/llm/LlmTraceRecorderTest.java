@@ -287,6 +287,37 @@ class LlmTraceRecorderTest {
     }
 
     @Test
+    void detectsDocumentationTruncationMarkerInPostProcessingTrace() throws Exception {
+        LlmConfiguration configuration = new LlmConfiguration(
+                org.evosuite.Properties.LlmProvider.OPENAI,
+                "model-1", "", "", 0.0, 256, 3, 1, 1,
+                true, tempDir, "run-doc-trunc");
+        LlmTraceRecorder recorder = new LlmTraceRecorder(configuration);
+
+        recorder.recordCall(
+                LlmRequest.of(
+                        Arrays.asList(
+                                LlmMessage.system("system"),
+                                LlmMessage.user("Documentation:\ns0\n"
+                                        + org.evosuite.llm.postprocess.LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER
+                                        + "\n")),
+                        LlmFeature.POST_PROCESSING),
+                new LlmTraceRecorder.CallOutcome("response", 10, 0, 5, 12L, "SUCCESS", ""));
+        recorder.recordCall(
+                LlmRequest.of(
+                        Arrays.asList(
+                                LlmMessage.system("system"),
+                                LlmMessage.user("Documentation:\ns0\n  memberJavadoc: complete\n")),
+                        LlmFeature.POST_PROCESSING),
+                new LlmTraceRecorder.CallOutcome("response", 10, 0, 5, 12L, "SUCCESS", ""));
+
+        java.util.List<String> lines = Files.readAllLines(recorder.getTraceFile(), StandardCharsets.UTF_8);
+        assertEquals(2, lines.size());
+        assertTrue(lines.get(0).contains("\"postprocessing_internal_context_truncated\":true"));
+        assertTrue(lines.get(1).contains("\"postprocessing_internal_context_truncated\":false"));
+    }
+
+    @Test
     void promptHashIsDeterministicFromMessageContent() {
         LlmConfiguration configuration = new LlmConfiguration(
                 org.evosuite.Properties.LlmProvider.OPENAI,

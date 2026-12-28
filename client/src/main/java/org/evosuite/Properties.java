@@ -2301,6 +2301,11 @@ public class Properties {
     @IntValue(min = 0)
     public static int LLM_POSTPROCESSING_MAX_CALLABLE_CHARS = 6000;
 
+    @Parameter(key = "llm_postprocessing_max_documentation_chars", group = "LLM",
+            description = "Maximum characters of documentation context per unified LLM request (0 = unlimited)")
+    @IntValue(min = 0)
+    public static int LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = 12000;
+
     @Parameter(key = "llm_postprocessing_max_collection_elements", group = "LLM",
             description = "Maximum collection or array elements summarized in unified LLM observations")
     @IntValue(min = 0)

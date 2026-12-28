@@ -53,6 +53,7 @@ class LlmAssertionRepairerTest {
     private boolean originalIncludeMethodJavadoc;
     private boolean originalIncludeMethodComments;
     private boolean originalIncludeRuntimeEvidence;
+    private int originalMaxDocumentationChars;
 
     @BeforeEach
     void saveProperties() {
@@ -61,6 +62,7 @@ class LlmAssertionRepairerTest {
         originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
         originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
         originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+        originalMaxDocumentationChars = Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS;
     }
 
     @AfterEach
@@ -70,6 +72,7 @@ class LlmAssertionRepairerTest {
         Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
         Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
         Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = originalMaxDocumentationChars;
     }
 
     @Test
@@ -334,6 +337,64 @@ class LlmAssertionRepairerTest {
                 regressionContext, regressionRejected, regressionOptions).get(0).getContent();
         assertTrue(regressionSystem.contains("preserve the existing runtime values and control flow"));
         assertFalse(regressionSystem.contains("documented intended behavior"));
+    }
+
+    @Test
+    void repairPromptAppliesDocumentationLengthCapAndMarker() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = 180;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        DefaultTestCase test = new DefaultTestCase();
+        MethodStatement statement = new MethodStatement(
+                test,
+                new GenericMethod(
+                        RepairRuntimeTypeFixture.class.getMethod("status"),
+                        RepairRuntimeTypeFixture.class),
+                null,
+                Collections.emptyList());
+        test.addStatement(statement);
+        StringBuilder longClassDoc = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            longClassDoc.append("Detailed service documentation sentence. ");
+        }
+        StatementDocumentation entry = new StatementDocumentation(
+                "s0",
+                0,
+                "org.example.Service",
+                MemberKind.METHOD,
+                "Service.status()->Object",
+                ExtractionReasonCode.DOCUMENTED,
+                new MemberDocumentation(longClassDoc.toString(), "Returns the documented status object.",
+                        Collections.emptyList(), Collections.emptyList()),
+                null,
+                "");
+        TestDocumentationResult documentation = new TestDocumentationResult(
+                "org.example.Service",
+                longClassDoc.toString(),
+                ExtractionReasonCode.DOCUMENTED,
+                "",
+                Collections.singletonList(entry),
+                DocumentationCoverageOutcome.FULL_DOCUMENTATION);
+        OracleContext context = OracleContext.from(test, null, Collections.emptyList(), documentation, options);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"TRUE\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult parsed = LlmPostProcessingResponseParser.parse(
+                raw, context.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> rejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        parsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String repairPrompt = LlmAssertionRepairer.buildRepairMessages(context, rejected, options)
+                .get(1).getContent();
+
+        assertTrue(repairPrompt.contains("Documentation:\n"));
+        assertTrue(repairPrompt.contains("Returns the documented status object."), repairPrompt);
+        assertTrue(repairPrompt.contains(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER), repairPrompt);
     }
 
     private static OracleContext intendedRepairContext(PostProcessingOptions options) throws Exception {
