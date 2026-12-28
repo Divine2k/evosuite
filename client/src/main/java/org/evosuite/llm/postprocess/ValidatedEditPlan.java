@@ -21,29 +21,39 @@ package org.evosuite.llm.postprocess;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
-/**
- * Immutable result of structural, expression, compile, and observed-execution
- * validation for one response.
- */
 public final class ValidatedEditPlan {
 
     private final LlmPostProcessingResponse response;
     private final List<LlmPostProcessingParseResult.Diagnostic> diagnostics;
+    private final Map<String, String> cutExecutionOutcomes;
 
     private ValidatedEditPlan(LlmPostProcessingResponse response,
-                              List<LlmPostProcessingParseResult.Diagnostic> diagnostics) {
+                              List<LlmPostProcessingParseResult.Diagnostic> diagnostics,
+                              Map<String, String> cutExecutionOutcomes) {
         this.response = response == null ? new LlmPostProcessingResponse() : response.copy();
         this.diagnostics = Collections.unmodifiableList(new ArrayList<>(
                 diagnostics == null
                         ? Collections.<LlmPostProcessingParseResult.Diagnostic>emptyList()
                         : diagnostics));
+        this.cutExecutionOutcomes = Collections.unmodifiableMap(new LinkedHashMap<>(
+                cutExecutionOutcomes == null
+                        ? Collections.<String, String>emptyMap()
+                        : cutExecutionOutcomes));
     }
 
     static ValidatedEditPlan create(LlmPostProcessingResponse response,
                                     List<LlmPostProcessingParseResult.Diagnostic> diagnostics) {
-        return new ValidatedEditPlan(response, diagnostics);
+        return create(response, diagnostics, Collections.<String, String>emptyMap());
+    }
+
+    static ValidatedEditPlan create(LlmPostProcessingResponse response,
+                                    List<LlmPostProcessingParseResult.Diagnostic> diagnostics,
+                                    Map<String, String> cutExecutionOutcomes) {
+        return new ValidatedEditPlan(response, diagnostics, cutExecutionOutcomes);
     }
 
     static ValidatedEditPlan success(LlmPostProcessingResponse response) {
@@ -71,5 +81,17 @@ public final class ValidatedEditPlan {
 
     public List<LlmPostProcessingParseResult.Diagnostic> getDiagnostics() {
         return diagnostics;
+    }
+
+    public Map<String, String> getCutExecutionOutcomes() {
+        return cutExecutionOutcomes;
+    }
+
+    public String getCutExecutionOutcome(String assertionId) {
+        if (assertionId == null) {
+            return "";
+        }
+        String outcome = cutExecutionOutcomes.get(assertionId);
+        return outcome == null ? "" : outcome;
     }
 }

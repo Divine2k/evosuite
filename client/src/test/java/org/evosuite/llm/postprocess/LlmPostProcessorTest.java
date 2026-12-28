@@ -998,6 +998,68 @@ class LlmPostProcessorTest {
     }
 
     @Test
+    void runUnifiedPostProcessing_intendedModePreservesCutExecutionOutcomesThroughRepairAndFinalLifecycle() throws Exception {
+        Properties.LLM_POSTPROCESSING_ENABLED = true;
+        Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.TARGET_CLASS = null;
+        Properties.LLM_POSTPROCESSING_ASSERTION_REPAIR_ATTEMPTS = 1;
+        DefaultTestCase test = uninterpretedIntReturnTest();
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        suite.addTest(test);
+        markAllTestsExecutedNormally(suite);
+        QueueCapturingModel model = new QueueCapturingModel();
+        model.enqueue("{\"schemaVersion\":2,\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"EQUALS\",\"expected\":\"99\",\"actual\":\"v1\",\"intent\":\"INTENDED\"},"
+                + "{\"assertionId\":\"a1\",\"kind\":\"EQUALS\",\"expected\":\"8\",\"actual\":\"v1\",\"intent\":\"INTENDED\"}"
+                + "]}");
+        model.enqueue("[{\"assertionId\":\"a1\",\"kind\":\"EQUALS\",\"expected\":\"7\",\"actual\":\"v1\",\"intent\":\"INTENDED\"}]");
+        Path traceDir = Files.createTempDirectory("llm-intended-lifecycle");
+        LlmConfiguration configuration = new LlmConfiguration(
+                Properties.LlmProvider.NONE, "mock", "", "", 0.0,
+                1024, 2, 0, 1, true, traceDir, "test-intended-lifecycle");
+        LlmService service = new LlmService(
+                model, LlmBudgetCoordinator.of(2), configuration,
+                new LlmStatistics(), new LlmTraceRecorder(configuration));
+
+        LlmPostProcessor.AssertionEvaluationRunner evalRunner = (proposal, validationTest, references, finalScope, options) -> {
+            if ("a0".equals(proposal.getAssertionId())) {
+                return LlmPostProcessor.EvaluationOutcome.assertionFalse("mutant mismatch");
+            }
+            if ("8".equals(proposal.getExpected())) {
+                return LlmPostProcessor.EvaluationOutcome.compileFailure("bad expression");
+            }
+            return LlmPostProcessor.EvaluationOutcome.accepted();
+        };
+        LlmPostProcessor phaseProcessor = new LlmPostProcessor(
+                service,
+                new RecordingFallbackRunner(0),
+                new FinalScopeCandidateRunner(7),
+                new FinalScopeStabilityRunner(7),
+                evalRunner,
+                null,
+                null);
+        LlmPostProcessingPhaseContext phaseContext = phaseProcessor.createPhaseContext();
+        int applied = phaseProcessor.runUnifiedPostProcessing(suite,
+                MinimizationResult.disabled(suite), phaseContext);
+        phaseProcessor.publishFinalAssertionReconciliation(phaseContext, suite, applied);
+
+        assertEquals(2, applied);
+        assertEquals(2, model.messages.size());
+        assertFalse(model.messages.get(1).get(1).getContent().contains("- a0:"));
+        assertTrue(model.messages.get(1).get(1).getContent().contains("- a1:"));
+
+        String trace = new String(Files.readAllBytes(traceDir.resolve("llm-trace.jsonl")),
+                StandardCharsets.UTF_8);
+        assertTrue(trace.contains("\"assertion_id\":\"a0\""));
+        assertTrue(trace.contains("\"assertion_id\":\"a1\""));
+        assertTrue(trace.contains("\"cut_execution_outcome\":\"FAIL\""));
+        assertTrue(trace.contains("\"cut_execution_outcome\":\"PASS\""));
+        assertTrue(trace.contains("\"lifecycle_state\":\"shipped\""));
+    }
+
+    @Test
     void finalReconciliation_classifiesCompileFilteredAssertionsSeparately() throws Exception {
         Properties.LLM_POSTPROCESSING_ENABLED = true;
         Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;

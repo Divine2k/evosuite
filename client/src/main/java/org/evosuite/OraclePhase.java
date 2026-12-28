@@ -43,6 +43,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -310,8 +311,11 @@ final class OraclePhase {
         }
 
         JUnitCheckBudget budget = new JUnitCheckBudget(new PhaseMemoryGuard());
+        boolean intendedMode = Properties.ORACLE_MODE == Properties.OracleMode.INTENDED;
+        Map<TestCase, JUnitAnalyzer.IntendedTestOutcome> intendedBaselines = intendedMode
+                ? new IdentityHashMap<TestCase, JUnitAnalyzer.IntendedTestOutcome>()
+                : null;
 
-        // compile and run each test one at a time. and keep track of total time
         long start = java.lang.System.currentTimeMillis();
         Iterator<TestCase> iter = testCases.iterator();
         int removedInSingleTestChecks = 0;
@@ -325,10 +329,10 @@ final class OraclePhase {
             TestCase tc = iter.next();
             List<TestCase> list = new ArrayList<>();
             list.add(tc);
-            numUnstable += JUnitAnalyzer.handleTestsThatAreUnstable(list);
+            numUnstable += intendedMode
+                    ? JUnitAnalyzer.handleTestsInIntendedMode(list, intendedBaselines)
+                    : JUnitAnalyzer.handleTestsThatAreUnstable(list);
             if (list.isEmpty()) {
-                // if the test was unstable and deleted, need to remove it from
-                // final testSuite
                 iter.remove();
                 removedInSingleTestChecks++;
             }
@@ -336,32 +340,25 @@ final class OraclePhase {
         if (removedInSingleTestChecks > 0) {
             logger.warn("JUnit per-test instability checks removed {} test(s)", removedInSingleTestChecks);
         }
-        /*
-         * compiling and running each single test individually will take more
-         * than compiling/running everything in on single suite. so it can be
-         * used as an upper bound
-         */
         long delta = java.lang.System.currentTimeMillis() - start;
 
-        // What running the whole suite once costs; the per-test total is an upper bound
-        // until the whole-suite check has actually been timed.
         long suiteRunMs = delta;
         budget.setPerTestChecksMs(delta);
         if (budget.mayRun(JUnitCheckBudget.Step.WHOLE_SUITE, 0)) {
             long suiteCheckStart = java.lang.System.currentTimeMillis();
-            numUnstable += JUnitAnalyzer.handleTestsThatAreUnstable(testCases);
+            numUnstable += intendedMode
+                    ? JUnitAnalyzer.handleTestsInIntendedMode(testCases, intendedBaselines)
+                    : JUnitAnalyzer.handleTestsThatAreUnstable(testCases);
             suiteRunMs = Math.min(suiteRunMs, java.lang.System.currentTimeMillis() - suiteCheckStart);
         }
 
-        // second passage on reverse order, this is to spot dependencies among
-        // tests
         if (testCases.size() > 1 && budget.mayRun(JUnitCheckBudget.Step.REVERSE_ORDER, 0)) {
             Collections.reverse(testCases);
             try {
-                numUnstable += JUnitAnalyzer.handleTestsThatAreUnstable(testCases);
+                numUnstable += intendedMode
+                        ? JUnitAnalyzer.handleTestsInIntendedMode(testCases, intendedBaselines)
+                        : JUnitAnalyzer.handleTestsThatAreUnstable(testCases);
             } finally {
-                // The reverse traversal is only a probe for order sensitivity;
-                // it must not silently become the emitted suite order.
                 Collections.reverse(testCases);
             }
         }

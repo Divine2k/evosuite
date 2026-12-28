@@ -175,12 +175,8 @@ public class LlmTraceRecorder {
         private final String purpose;
         private final String assertionSource;
         private final String candidateId;
+        private final String cutExecutionOutcome;
 
-        /**
-         * Creates a lifecycle record with the placement site and placement exception of the assertion.
-         *
-         * @param testIndex the index of the test the assertion belongs to
-         */
         public PostProcessingAssertionLifecycleRecord(int testIndex,
                                                       String minimizationStatus,
                                                       String minimizationStopCause,
@@ -198,6 +194,30 @@ public class LlmTraceRecorder {
                                                       String candidateId,
                                                       String placementSite,
                                                       String placementExceptionId) {
+            this(testIndex, minimizationStatus, minimizationStopCause, lifecycleState, callKind,
+                    assertionId, assertionKind, actual, expected, delta, intent,
+                    placementAfterStatementId, purpose, assertionSource, candidateId,
+                    placementSite, placementExceptionId, "");
+        }
+
+        public PostProcessingAssertionLifecycleRecord(int testIndex,
+                                                      String minimizationStatus,
+                                                      String minimizationStopCause,
+                                                      String lifecycleState,
+                                                      String callKind,
+                                                      String assertionId,
+                                                      String assertionKind,
+                                                      String actual,
+                                                      String expected,
+                                                      String delta,
+                                                      String intent,
+                                                      String placementAfterStatementId,
+                                                      String purpose,
+                                                      String assertionSource,
+                                                      String candidateId,
+                                                      String placementSite,
+                                                      String placementExceptionId,
+                                                      String cutExecutionOutcome) {
             this.testIndex = testIndex;
             this.minimizationStatus = minimizationStatus == null ? "" : minimizationStatus;
             this.minimizationStopCause = minimizationStopCause == null ? "" : minimizationStopCause;
@@ -216,6 +236,7 @@ public class LlmTraceRecorder {
             this.purpose = purpose == null ? "" : purpose;
             this.assertionSource = assertionSource == null ? "" : assertionSource;
             this.candidateId = candidateId == null ? "" : candidateId;
+            this.cutExecutionOutcome = cutExecutionOutcome == null ? "" : cutExecutionOutcome;
         }
     }
 
@@ -389,6 +410,9 @@ public class LlmTraceRecorder {
         traceRecord.put("assertion_purpose", record.purpose);
         traceRecord.put("assertion_source", record.assertionSource);
         traceRecord.put("candidate_id", record.candidateId);
+        if (!record.cutExecutionOutcome.isEmpty()) {
+            traceRecord.put("cut_execution_outcome", record.cutExecutionOutcome);
+        }
 
         writeQuietly(traceRecord, "LLM post-processing lifecycle trace");
     }

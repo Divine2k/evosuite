@@ -434,13 +434,16 @@ public final class ExecutableSnippetEngine {
     /**
      * Evaluates an assertion snippet with separate compilation and evaluation timeouts.
      */
+    public boolean containsForbiddenSourceFqn(String source) {
+        return source != null && FORBIDDEN_FQN_IN_SOURCE_PATTERN.matcher(source).find();
+    }
+
     public boolean evaluateAssertion(String assertionCode,
                                      Map<String, Type> variableTypes,
                                      Map<String, Object> variableValues,
                                      long compileTimeoutMs,
                                      long evaluationTimeoutMs) throws Throwable {
-        // Sanitizing would comment the assertion out and make it hold vacuously.
-        if (FORBIDDEN_FQN_IN_SOURCE_PATTERN.matcher(assertionCode).find()) {
+        if (containsForbiddenSourceFqn(assertionCode)) {
             return false;
         }
         try {

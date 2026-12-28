@@ -19,6 +19,7 @@
  */
 package org.evosuite.llm.postprocess;
 
+import org.evosuite.Properties;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.execution.ExecutableSnippetEngine;
@@ -28,6 +29,7 @@ import org.evosuite.testcase.variable.VariableReference;
 
 import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -111,29 +113,62 @@ final class PostProcessingAssertionValidator {
                     "Stability re-execution did not produce a normal final scope");
         }
 
+        PostProcessingOptions effectiveOptions = options == null
+                ? PostProcessingOptions.fromProperties()
+                : options;
         LlmPostProcessingReferences validationReferences = LlmPostProcessingReferences.from(validationTest);
         LlmPostProcessingReferences stabilityReferences = LlmPostProcessingReferences.from(stabilityTest);
         LlmPostProcessingResponse filtered = response.withoutAssertions();
         List<LlmPostProcessingParseResult.Diagnostic> diagnostics = new ArrayList<>();
+        boolean intendedMode = effectiveOptions.oracleMode() == Properties.OracleMode.INTENDED;
+        Map<String, String> cutExecutionOutcomes = intendedMode
+                ? new LinkedHashMap<String, String>()
+                : Collections.<String, String>emptyMap();
         for (LlmPostProcessingResponse.AssertionProposal proposal : response.getAssertions()) {
             LlmPostProcessor.EvaluationOutcome originalOutcome = assertionEvaluationRunner.evaluate(
-                    proposal, validationTest, validationReferences, originalFinalScope, options);
-            if (!originalOutcome.isAccepted()) {
+                    proposal, validationTest, validationReferences, originalFinalScope, effectiveOptions);
+            if (!intendedMode) {
+                if (!originalOutcome.isAccepted()) {
+                    diagnostics.add(validationDiagnostic(proposal, originalOutcome,
+                            "Assertion rejected against original observed final scope"));
+                    continue;
+                }
+
+                LlmPostProcessor.EvaluationOutcome stabilityOutcome = assertionEvaluationRunner.evaluate(
+                        proposal, stabilityTest, stabilityReferences, stabilityFinalScope, effectiveOptions);
+                if (!stabilityOutcome.isAccepted()) {
+                    diagnostics.add(validationDiagnostic(proposal, stabilityOutcome.asStabilityFailure(),
+                            "Assertion rejected against stability final scope"));
+                    continue;
+                }
+                filtered.addAssertion(proposal);
+                continue;
+            }
+
+            if (!originalOutcome.isAccepted() && !originalOutcome.isAssertionFalse()) {
                 diagnostics.add(validationDiagnostic(proposal, originalOutcome,
                         "Assertion rejected against original observed final scope"));
                 continue;
             }
-
             LlmPostProcessor.EvaluationOutcome stabilityOutcome = assertionEvaluationRunner.evaluate(
-                    proposal, stabilityTest, stabilityReferences, stabilityFinalScope, options);
-            if (!stabilityOutcome.isAccepted()) {
+                    proposal, stabilityTest, stabilityReferences, stabilityFinalScope, effectiveOptions);
+            if (!stabilityOutcome.isAccepted() && !stabilityOutcome.isAssertionFalse()) {
                 diagnostics.add(validationDiagnostic(proposal, stabilityOutcome.asStabilityFailure(),
                         "Assertion rejected against stability final scope"));
                 continue;
             }
+            if (originalOutcome.isAccepted() != stabilityOutcome.isAccepted()) {
+                diagnostics.add(validationDiagnostic(proposal,
+                        LlmPostProcessor.EvaluationOutcome.stabilityFailure(
+                                "Assertion result was unstable across executions"),
+                        "Assertion result was unstable across executions"));
+                continue;
+            }
             filtered.addAssertion(proposal);
+            cutExecutionOutcomes.put(proposal.getAssertionId(),
+                    originalOutcome.isAccepted() ? "PASS" : "FAIL");
         }
-        return ValidatedEditPlan.create(filtered, diagnostics);
+        return ValidatedEditPlan.create(filtered, diagnostics, cutExecutionOutcomes);
     }
 
     private static LlmPostProcessingParseResult.Diagnostic validationDiagnostic(
@@ -190,12 +225,18 @@ final class PostProcessingAssertionValidator {
                             accessibleType == null ? variable.getType() : accessibleType);
                     variableValues.put(entry.getKey(), variable.getObject(finalScope));
                 }
-                return ExecutableSnippetEngine.INSTANCE.evaluateAssertion(assertion.render(null),
+                String renderedAssertion = assertion.render(null);
+                if (ExecutableSnippetEngine.INSTANCE.containsForbiddenSourceFqn(renderedAssertion)) {
+                    return LlmPostProcessor.EvaluationOutcome.safetyFailure(
+                            LlmPostProcessingParseResult.DiagnosticCode.OBSERVED_EXECUTION,
+                            "Assertion references a forbidden internal JDK type");
+                }
+                return ExecutableSnippetEngine.INSTANCE.evaluateAssertion(renderedAssertion,
                         variableTypes, variableValues,
                         options.assertionPolicy().compileTimeoutMs(),
                         options.assertionPolicy().evalTimeoutMs())
                         ? LlmPostProcessor.EvaluationOutcome.accepted()
-                        : LlmPostProcessor.EvaluationOutcome.observedFailure(
+                        : LlmPostProcessor.EvaluationOutcome.assertionFalse(
                         "Assertion did not hold in the final scope");
             } catch (ExecutableSnippetEngine.AssertionCompilationTimeoutException e) {
                 return LlmPostProcessor.EvaluationOutcome.compileFailure(e.getMessage());

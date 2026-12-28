@@ -179,6 +179,7 @@ final class LlmTestPostProcessor {
             result.set(PostProcessingCounter.COMMENTS_PROPOSED, proposedCounts.getComments());
             result.set(PostProcessingCounter.SECTION_BREAKS_PROPOSED, proposedCounts.getSectionBreaks());
             result.set(PostProcessingCounter.ASSERTIONS_PROPOSED, proposedCounts.getAssertions());
+            Map<String, String> cutExecutionOutcomes = Collections.emptyMap();
             if (assertionsEnabledForTest) {
                 List<LlmPostProcessingParseResult.Diagnostic> initialValidationDiagnostics =
                         Collections.emptyList();
@@ -194,6 +195,7 @@ final class LlmTestPostProcessor {
                             parseResult.getRawAssertions(), testIndex, minimizationResult,
                             "initial", "validation");
                     response = validationResult.getResponse();
+                    cutExecutionOutcomes = validationResult.getCutExecutionOutcomes();
                     initialValidationDiagnostics = validationResult.getDiagnostics();
                     result.diagnosticCounters.add(validationResult.getDiagnostics());
                 }
@@ -209,8 +211,8 @@ final class LlmTestPostProcessor {
                     result.set(PostProcessingCounter.ASSERTIONS_ACCEPTED_INITIAL, response.getAssertions().size());
                     AssertionRepairResult repairResult =
                             repairRejectedAssertionsIfPossible(parseResult,
-                                    response, initialValidationDiagnostics, oracleContext, validationTest,
-                                    contextExecutionResult, limits,
+                                    response, cutExecutionOutcomes, initialValidationDiagnostics, oracleContext,
+                                    validationTest, contextExecutionResult, limits,
                                     requestedCallsBeforeTest
                                             + result.get(PostProcessingCounter.REQUESTED_CALLS), testIndex,
                                     minimizationResult);
@@ -218,6 +220,7 @@ final class LlmTestPostProcessor {
                             repairResult.rawAssertions,
                             testIndex, minimizationResult, "repair", "validation");
                     response = repairResult.response;
+                    cutExecutionOutcomes = repairResult.cutExecutionOutcomes;
                     result.add(PostProcessingCounter.REQUESTED_CALLS, repairResult.calls);
                     result.set(PostProcessingCounter.REPAIR_CALLS, repairResult.calls);
                     result.set(PostProcessingCounter.REPAIR_CALLS_SKIPPED_BUDGET, repairResult.callsSkippedBudget);
@@ -233,7 +236,7 @@ final class LlmTestPostProcessor {
             } else if (!response.getAssertions().isEmpty()) {
                 response = response.withoutAssertions();
             }
-            recordAssertionLifecycle(response.getAssertions(), testIndex,
+            recordAssertionLifecycle(response.getAssertions(), cutExecutionOutcomes, testIndex,
                     minimizationResult, "accepted_final", "final");
             LlmPostProcessingEditApplier.ApplyResult applied = LlmPostProcessingEditApplier.apply(
                     test, oracleContext.getReferences(), response, assertionEligible, contextExecutionResult,
@@ -243,8 +246,8 @@ final class LlmTestPostProcessor {
             result.set(PostProcessingCounter.COMMENTS_APPLIED, applied.getCommentsApplied());
             result.set(PostProcessingCounter.SECTION_BREAKS_APPLIED, applied.getSectionBreaksApplied());
             result.set(PostProcessingCounter.ASSERTIONS_APPLIED, applied.getAssertionsApplied());
-            recordAppliedAssertionLifecycle(response, applied.getAppliedAssertions(), testIndex,
-                    minimizationResult);
+            recordAppliedAssertionLifecycle(response, applied.getAppliedAssertions(), cutExecutionOutcomes,
+                    testIndex, minimizationResult);
             if (result.stopReason == LlmPostProcessingPhase.StopReason.LOW_MEMORY
                     || phaseContext.isLowMemory()) {
                 result.stopReason = LlmPostProcessingPhase.StopReason.LOW_MEMORY;
@@ -357,12 +360,24 @@ final class LlmTestPostProcessor {
             MinimizationResult minimizationResult,
             String lifecycleState,
             String callKind) {
+        recordAssertionLifecycle(proposals, Collections.<String, String>emptyMap(), testIndex,
+                minimizationResult, lifecycleState, callKind);
+    }
+
+    void recordAssertionLifecycle(
+            List<AssertionProposal> proposals,
+            Map<String, String> cutExecutionOutcomes,
+            int testIndex,
+            MinimizationResult minimizationResult,
+            String lifecycleState,
+            String callKind) {
         if (proposals == null || !isTracing()) {
             return;
         }
         for (AssertionProposal proposal : proposals) {
+            String cutExecutionOutcome = cutExecutionOutcomeFor(cutExecutionOutcomes, proposal);
             recordAssertionLifecycle(llmService, proposal, testIndex, minimizationResult,
-                    lifecycleState, callKind);
+                    lifecycleState, callKind, cutExecutionOutcome);
         }
     }
 
@@ -373,6 +388,18 @@ final class LlmTestPostProcessor {
             MinimizationResult minimizationResult,
             String lifecycleState,
             String callKind) {
+        recordAssertionLifecycle(service, proposal, testIndex, minimizationResult,
+                lifecycleState, callKind, "");
+    }
+
+    static void recordAssertionLifecycle(
+            LlmService service,
+            AssertionProposal proposal,
+            int testIndex,
+            MinimizationResult minimizationResult,
+            String lifecycleState,
+            String callKind,
+            String cutExecutionOutcome) {
         if (service == null || proposal == null) {
             return;
         }
@@ -394,12 +421,23 @@ final class LlmTestPostProcessor {
                         proposal.getSource(),
                         proposal.getCandidateId(),
                         "",
-                        ""));
+                        "",
+                        cutExecutionOutcome));
     }
 
     void recordAppliedAssertionLifecycle(
             LlmPostProcessingResponse response,
             List<TemplateCodeAssertion> appliedAssertions,
+            int testIndex,
+            MinimizationResult minimizationResult) {
+        recordAppliedAssertionLifecycle(response, appliedAssertions, Collections.<String, String>emptyMap(),
+                testIndex, minimizationResult);
+    }
+
+    void recordAppliedAssertionLifecycle(
+            LlmPostProcessingResponse response,
+            List<TemplateCodeAssertion> appliedAssertions,
+            Map<String, String> cutExecutionOutcomes,
             int testIndex,
             MinimizationResult minimizationResult) {
         if (response == null || appliedAssertions == null || appliedAssertions.isEmpty() || !isTracing()) {
@@ -412,12 +450,22 @@ final class LlmTestPostProcessor {
             if (proposal == null) {
                 continue;
             }
+            String cutExecutionOutcome = cutExecutionOutcomeFor(cutExecutionOutcomes, proposal);
             recordAssertionLifecycle(llmService, proposal, testIndex, minimizationResult,
-                    "applied", "final");
+                    "applied", "final", cutExecutionOutcome);
             traces.add(new LlmPostProcessor.AppliedAssertionTrace(llmService, proposal,
                     LlmPostProcessor.assertionSignatureForSession(assertion),
-                    testIndex, minimizationResult));
+                    testIndex, minimizationResult, cutExecutionOutcome));
         }
+    }
+
+    private static String cutExecutionOutcomeFor(Map<String, String> cutExecutionOutcomes,
+                                                 AssertionProposal proposal) {
+        if (cutExecutionOutcomes == null || proposal == null || proposal.getAssertionId() == null) {
+            return "";
+        }
+        String outcome = cutExecutionOutcomes.get(proposal.getAssertionId());
+        return outcome == null ? "" : outcome;
     }
 
     private ExecutionResult executionResultWithFinalScope(TestChromosome chromosome,
@@ -614,6 +662,7 @@ final class LlmTestPostProcessor {
     AssertionRepairResult repairRejectedAssertionsIfPossible(
             LlmPostProcessingParseResult parseResult,
             LlmPostProcessingResponse acceptedResponse,
+            Map<String, String> acceptedCutExecutionOutcomes,
             List<LlmPostProcessingParseResult.Diagnostic> validationDiagnostics,
             OracleContext context,
             TestCase validationTest,
@@ -624,21 +673,21 @@ final class LlmTestPostProcessor {
             MinimizationResult minimizationResult) {
         PostProcessingOptions options = phaseContext.options();
         if (!options.repairFallbackPolicy().assertionRepairEnabled()) {
-            return AssertionRepairResult.noCall(acceptedResponse);
+            return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
         }
         if (options.repairFallbackPolicy().repairPolicy()
                 == Properties.LlmPostProcessingRepairPolicy.NONE) {
-            return AssertionRepairResult.noCall(acceptedResponse);
+            return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
         }
         if (acceptedResponse.getAssertions().size() >= options.assertionPolicy().maxAssertions()) {
-            return AssertionRepairResult.noCall(acceptedResponse);
+            return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
         }
 
         List<LlmAssertionRepairer.RejectedAssertion> rejected =
                 LlmAssertionRepairer.collectRepairableRejectedAssertions(
                         parseResult, acceptedResponse, validationDiagnostics);
         if (rejected.isEmpty()) {
-            return AssertionRepairResult.noCall(acceptedResponse);
+            return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
         }
         if (options.repairFallbackPolicy().repairPolicy()
                 == Properties.LlmPostProcessingRepairPolicy.TARGETED_ONE
@@ -647,10 +696,10 @@ final class LlmTestPostProcessor {
         }
         if (!llmService.hasBudget(LlmFeature.POST_PROCESSING)
                 || (limits.maxCalls > 0 && requestedCalls >= limits.maxCalls)) {
-            return AssertionRepairResult.skippedBudget(acceptedResponse);
+            return AssertionRepairResult.skippedBudget(acceptedResponse, acceptedCutExecutionOutcomes);
         }
         if (!phaseContext.canStartAnotherLlmCall()) {
-            return AssertionRepairResult.noCall(acceptedResponse);
+            return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
         }
 
         Set<String> repairableIds = new HashSet<>();
@@ -671,7 +720,7 @@ final class LlmTestPostProcessor {
             if (repairParseResult.isInfrastructureFailure()) {
                 logger.debug("Unified LLM post-processing repair response could not be parsed: {}",
                         repairParseResult.getInfrastructureFailureReason());
-                return AssertionRepairResult.called(acceptedResponse, rejected.size(),
+                return AssertionRepairResult.called(acceptedResponse, acceptedCutExecutionOutcomes, rejected.size(),
                         0, 0, java.util.Collections.<LlmPostProcessingParseResult.Diagnostic>emptyList(),
                         java.util.Collections.<LlmPostProcessingParseResult.RawAssertion>emptyList());
             }
@@ -682,25 +731,45 @@ final class LlmTestPostProcessor {
             repairDiagnostics.addAll(validationResult.getDiagnostics());
             LlmPostProcessingResponse mergedResponse = mergeAcceptedAndRepairedAssertions(acceptedResponse,
                     validationResult.getResponse(), options.assertionPolicy().maxAssertions());
+            Map<String, String> mergedOutcomes = mergeCutExecutionOutcomes(
+                    mergedResponse, acceptedCutExecutionOutcomes, validationResult.getCutExecutionOutcomes());
             int repairedAccepted = Math.max(0,
                     mergedResponse.getAssertions().size() - acceptedResponse.getAssertions().size());
-            return AssertionRepairResult.called(mergedResponse, rejected.size(),
+            return AssertionRepairResult.called(mergedResponse, mergedOutcomes, rejected.size(),
                     repairParseResult.getProposedCounts().getAssertions(), repairedAccepted,
                     repairDiagnostics, repairParseResult.getRawAssertions());
         } catch (LlmBudgetExceededException e) {
             throw e;
         } catch (RuntimeException e) {
             if (LlmPostProcessor.isInterruption(e)) {
-                // Let the per-test processor stop the phase instead of
-                // applying and falling back on an interrupted thread.
                 throw e;
             }
             logger.debug("Unified LLM post-processing assertion repair skipped after failure: {}",
                     e.getMessage());
-            return AssertionRepairResult.called(acceptedResponse, rejected.size(),
+            return AssertionRepairResult.called(acceptedResponse, acceptedCutExecutionOutcomes, rejected.size(),
                     0, 0, java.util.Collections.<LlmPostProcessingParseResult.Diagnostic>emptyList(),
                     java.util.Collections.<LlmPostProcessingParseResult.RawAssertion>emptyList());
         }
+    }
+
+    private static Map<String, String> mergeCutExecutionOutcomes(
+            LlmPostProcessingResponse mergedResponse,
+            Map<String, String> acceptedOutcomes,
+            Map<String, String> repairedOutcomes) {
+        if ((acceptedOutcomes == null || acceptedOutcomes.isEmpty())
+                && (repairedOutcomes == null || repairedOutcomes.isEmpty())) {
+            return Collections.emptyMap();
+        }
+        Map<String, String> merged = new java.util.LinkedHashMap<>();
+        for (AssertionProposal proposal : mergedResponse.getAssertions()) {
+            String id = proposal.getAssertionId();
+            if (acceptedOutcomes != null && acceptedOutcomes.containsKey(id)) {
+                merged.put(id, acceptedOutcomes.get(id));
+            } else if (repairedOutcomes != null && repairedOutcomes.containsKey(id)) {
+                merged.put(id, repairedOutcomes.get(id));
+            }
+        }
+        return Collections.unmodifiableMap(merged);
     }
 
     private static LlmPostProcessingResponse mergeAcceptedAndRepairedAssertions(
@@ -770,6 +839,7 @@ final class LlmTestPostProcessor {
 
     static final class AssertionRepairResult {
         final LlmPostProcessingResponse response;
+        final Map<String, String> cutExecutionOutcomes;
         final int calls;
         final int callsSkippedBudget;
         final int assertionsRequested;
@@ -778,11 +848,16 @@ final class LlmTestPostProcessor {
         final List<LlmPostProcessingParseResult.Diagnostic> diagnostics;
         final List<LlmPostProcessingParseResult.RawAssertion> rawAssertions;
 
-        private AssertionRepairResult(LlmPostProcessingResponse response, int calls, int callsSkippedBudget,
+        private AssertionRepairResult(LlmPostProcessingResponse response,
+                                      Map<String, String> cutExecutionOutcomes,
+                                      int calls, int callsSkippedBudget,
                                       int assertionsRequested, int assertionsProposed, int assertionsAccepted,
                                       List<LlmPostProcessingParseResult.Diagnostic> diagnostics,
                                       List<LlmPostProcessingParseResult.RawAssertion> rawAssertions) {
             this.response = response;
+            this.cutExecutionOutcomes = cutExecutionOutcomes == null
+                    ? Collections.<String, String>emptyMap()
+                    : cutExecutionOutcomes;
             this.calls = calls;
             this.callsSkippedBudget = callsSkippedBudget;
             this.assertionsRequested = assertionsRequested;
@@ -796,23 +871,26 @@ final class LlmTestPostProcessor {
                     : rawAssertions;
         }
 
-        private static AssertionRepairResult noCall(LlmPostProcessingResponse response) {
-            return new AssertionRepairResult(response, 0, 0, 0, 0, 0,
+        private static AssertionRepairResult noCall(LlmPostProcessingResponse response,
+                                                    Map<String, String> cutExecutionOutcomes) {
+            return new AssertionRepairResult(response, cutExecutionOutcomes, 0, 0, 0, 0, 0,
                     java.util.Collections.<LlmPostProcessingParseResult.Diagnostic>emptyList(), null);
         }
 
-        private static AssertionRepairResult skippedBudget(LlmPostProcessingResponse response) {
-            return new AssertionRepairResult(response, 0, 1, 0, 0, 0,
+        private static AssertionRepairResult skippedBudget(LlmPostProcessingResponse response,
+                                                           Map<String, String> cutExecutionOutcomes) {
+            return new AssertionRepairResult(response, cutExecutionOutcomes, 0, 1, 0, 0, 0,
                     java.util.Collections.<LlmPostProcessingParseResult.Diagnostic>emptyList(), null);
         }
 
         private static AssertionRepairResult called(LlmPostProcessingResponse response,
+                                                    Map<String, String> cutExecutionOutcomes,
                                                     int assertionsRequested,
                                                     int assertionsProposed,
                                                     int assertionsAccepted,
                                                     List<LlmPostProcessingParseResult.Diagnostic> diagnostics,
                                                     List<LlmPostProcessingParseResult.RawAssertion> rawAssertions) {
-            return new AssertionRepairResult(response, 1, 0, assertionsRequested,
+            return new AssertionRepairResult(response, cutExecutionOutcomes, 1, 0, assertionsRequested,
                     assertionsProposed, assertionsAccepted, diagnostics, rawAssertions);
         }
     }

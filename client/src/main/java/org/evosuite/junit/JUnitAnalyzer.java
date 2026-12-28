@@ -51,14 +51,18 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -175,6 +179,271 @@ public abstract class JUnitAnalyzer {
             }
 
         } // end of while
+    }
+
+    public static final class IntendedTestOutcome {
+        private static final Pattern IDENTITY_HASH_PATTERN =
+                Pattern.compile("(?<=[A-Za-z0-9_$;])@[0-9a-f]{1,8}(?![A-Za-z0-9_$.])");
+        private static final IntendedTestOutcome PASSED = new IntendedTestOutcome(false, "", "");
+
+        private final boolean assertionFailure;
+        private final String exceptionClassName;
+        private final String normalizedMessage;
+
+        private IntendedTestOutcome(boolean assertionFailure,
+                                    String exceptionClassName,
+                                    String normalizedMessage) {
+            this.assertionFailure = assertionFailure;
+            this.exceptionClassName = exceptionClassName == null ? "" : exceptionClassName;
+            this.normalizedMessage = normalizedMessage == null ? "" : normalizedMessage;
+        }
+
+        public static IntendedTestOutcome passed() {
+            return PASSED;
+        }
+
+        public static IntendedTestOutcome assertionFailure(JUnitFailure failure) {
+            String exceptionClass = failure == null || failure.getExceptionClassName() == null
+                    ? "" : failure.getExceptionClassName();
+            String message = failure == null || failure.getMessage() == null
+                    ? "" : IDENTITY_HASH_PATTERN.matcher(failure.getMessage()).replaceAll("@<hash>");
+            return new IntendedTestOutcome(true, exceptionClass, message);
+        }
+
+        public boolean isAssertionFailure() {
+            return assertionFailure;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof IntendedTestOutcome)) {
+                return false;
+            }
+            IntendedTestOutcome other = (IntendedTestOutcome) obj;
+            return assertionFailure == other.assertionFailure
+                    && exceptionClassName.equals(other.exceptionClassName)
+                    && normalizedMessage.equals(other.normalizedMessage);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(assertionFailure, exceptionClassName, normalizedMessage);
+        }
+
+        @Override
+        public String toString() {
+            if (!assertionFailure) {
+                return "PASS";
+            }
+            return "ASSERTION_FAILURE(" + exceptionClassName + ": " + normalizedMessage + ")";
+        }
+    }
+
+    public static int handleTestsInIntendedMode(List<TestCase> tests,
+                                                Map<TestCase, IntendedTestOutcome> baselineOutcomes) {
+        logger.info("Going to execute: handleTestsInIntendedMode");
+
+        if (tests == null || tests.isEmpty()) {
+            return 0;
+        }
+        Map<TestCase, IntendedTestOutcome> outcomes = baselineOutcomes == null
+                ? new IdentityHashMap<TestCase, IntendedTestOutcome>()
+                : baselineOutcomes;
+        return withCompiledSuite(tests, new IntendedInstabilityCheck(tests, outcomes));
+    }
+
+    private static final class IntendedInstabilityCheck extends CompiledSuiteCheck<Integer> {
+
+        private final List<TestCase> tests;
+        private final Map<TestCase, IntendedTestOutcome> baselineOutcomes;
+        private int numUnstable = 0;
+        private int incompleteRoundsBeforeRun = 0;
+
+        private IntendedInstabilityCheck(List<TestCase> tests,
+                                         Map<TestCase, IntendedTestOutcome> baselineOutcomes) {
+            this.tests = tests;
+            this.baselineOutcomes = baselineOutcomes;
+        }
+
+        @Override
+        Integer notRun() {
+            return numUnstable;
+        }
+
+        @Override
+        Integer noTmpDir() {
+            logger.error("Failed to create tmp dir");
+            JUnitCheckState.recordIncomplete(
+                    "intended stability check: failed to create tmp dir; test(s) kept unchecked");
+            return numUnstable;
+        }
+
+        @Override
+        Integer rejected() {
+            logger.warn("Failed to compile the test cases ");
+            JUnitCheckState.recordIncomplete(
+                    "intended stability check: whole-suite compile failed unexpectedly; test(s) kept unchecked");
+            return numUnstable;
+        }
+
+        @Override
+        Integer beforeLoading() {
+            if (!TimeController.getInstance().hasTimeToExecuteATestCase()) {
+                logger.error("Ran out of time while checking tests");
+                JUnitCheckState.recordIncomplete("ran out of time before running the intended stability check");
+                return numUnstable;
+            }
+            incompleteRoundsBeforeRun = JUnitCheckState.getIncompleteRounds();
+            return null;
+        }
+
+        @Override
+        Integer notLoaded() {
+            logger.error("Found no classes for compiled tests");
+            JUnitCheckState.recordIncomplete(
+                    "intended stability check: failed to load compiled test classes; test(s) kept unchecked");
+            return numUnstable;
+        }
+
+        @Override
+        Integer judge(JUnitResult result, Class<?>[] testClasses, List<String> testMethodNames) {
+            final List<TestCase> written = new ArrayList<>(tests);
+            Set<TestCase> removed = Collections.newSetFromMap(new IdentityHashMap<TestCase, Boolean>());
+            Set<TestCase> indeterminate = Collections.newSetFromMap(new IdentityHashMap<TestCase, Boolean>());
+            Map<TestCase, IntendedTestOutcome> assertionFailures = new IdentityHashMap<>();
+            boolean unmatchedFailure = false;
+
+            if (!result.wasSuccessful()) {
+                AtomicBoolean watchdogCulpritSeen = new AtomicBoolean(false);
+                for (JUnitFailure failure : result.getFailures()) {
+                    String testName = failure.getDescriptionMethodName();
+                    int writtenIndex = writtenIndexOf(testMethodNames, testName, written.size());
+                    TestCase failingTest = writtenIndex >= 0 ? written.get(writtenIndex) : null;
+                    switch (JUnitFailurePolicy.classify(result, failure, failingTest, testClasses,
+                            watchdogCulpritSeen)) {
+                        case EXPECTED:
+                        case AGENT_ATTACH:
+                        case RESOURCE_LIMIT:
+                        case TIMEOUT:
+                        case WATCHDOG_CASUALTY:
+                            if (failingTest != null) {
+                                indeterminate.add(failingTest);
+                            } else {
+                                unmatchedFailure = true;
+                            }
+                            continue;
+                        case SUITE_FAILURE:
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("Issue in scaffolding of the test suite: ").append(failure.getMessage()).append("\n");
+                            sb.append("Stack trace:\n");
+                            for (String elem : failure.getExceptionStackTrace()) {
+                                sb.append(elem).append("\n");
+                            }
+                            logger.error(sb.toString());
+                            numUnstable = tests.size();
+                            tests.clear();
+                            return numUnstable;
+                        case ENVIRONMENT:
+                            logger.warn("Removing test {} due deterministic environment failure: {}: {}",
+                                    testName, failure.getExceptionClassName(), failure.getMessage());
+                            if (failingTest != null) {
+                                if (removed.add(failingTest)) {
+                                    removeByIdentity(tests, failingTest);
+                                    baselineOutcomes.remove(failingTest);
+                                }
+                            } else {
+                                unmatchedFailure = true;
+                            }
+                            continue;
+                        default:
+                            break;
+                    }
+
+                    if (failingTest == null) {
+                        unmatchedFailure = true;
+                        continue;
+                    }
+                    if (removed.contains(failingTest)) {
+                        continue;
+                    }
+                    if (!failure.isAssertionError()) {
+                        logger.warn("Removing crashing test named {} -> {}: {}",
+                                testName, failure.getExceptionClassName(), failure.getMessage());
+                        boolean alreadyUnstable = failingTest.isUnstable();
+                        if (removed.add(failingTest)) {
+                            FunctionalMockStatement.completePendingStubsWithNulls(failingTest);
+                            removeByIdentity(tests, failingTest);
+                            baselineOutcomes.remove(failingTest);
+                            if (!alreadyUnstable) {
+                                numUnstable++;
+                            }
+                        }
+                        continue;
+                    }
+                    if (!failingTest.hasAssertions()) {
+                        logger.warn("Found unstable assertion-free test named {} -> {}: {}",
+                                testName, failure.getExceptionClassName(), failure.getMessage());
+                        if (!indeterminate.contains(failingTest) && !failingTest.isUnstable()) {
+                            FunctionalMockStatement.completePendingStubsWithNulls(failingTest);
+                            failingTest.setUnstable(true);
+                            numUnstable++;
+                        }
+                        indeterminate.add(failingTest);
+                        baselineOutcomes.remove(failingTest);
+                        continue;
+                    }
+                    if (!failingTest.isUnstable() && !assertionFailures.containsKey(failingTest)) {
+                        assertionFailures.put(failingTest, IntendedTestOutcome.assertionFailure(failure));
+                    }
+                }
+            }
+
+            boolean incompleteOrSynthesized = JUnitCheckState.getIncompleteRounds() > incompleteRoundsBeforeRun
+                    || unmatchedFailure
+                    || result.getFailureCount() != result.getFailures().size()
+                    || (!result.wasSuccessful() && result.getFailures().isEmpty())
+                    || result.getRunCount() < written.size();
+            if (incompleteOrSynthesized) {
+                return numUnstable;
+            }
+
+            for (TestCase test : written) {
+                if (removed.contains(test) || indeterminate.contains(test) || test.isUnstable()) {
+                    continue;
+                }
+                IntendedTestOutcome current = assertionFailures.containsKey(test)
+                        ? assertionFailures.get(test)
+                        : IntendedTestOutcome.passed();
+                IntendedTestOutcome previous = baselineOutcomes.get(test);
+                if (previous == null) {
+                    baselineOutcomes.put(test, current);
+                    continue;
+                }
+                if (!previous.equals(current)) {
+                    logger.warn("Found flaky test in INTENDED mode: previous={} current={}",
+                            previous, current);
+                    FunctionalMockStatement.completePendingStubsWithNulls(test);
+                    test.setUnstable(true);
+                    numUnstable++;
+                    baselineOutcomes.remove(test);
+                }
+            }
+            return numUnstable;
+        }
+
+        @Override
+        Integer failed(Exception e) {
+            logger.error("" + e, e);
+            return numUnstable;
+        }
+
+        @Override
+        void notDeleted(File dir, Exception e) {
+            logger.warn("Cannot delete tmp dir: " + dir.getName(), e);
+        }
     }
 
     /**
@@ -487,7 +756,8 @@ public abstract class JUnitAnalyzer {
         if (tests == null || tests.size() < 2) {
             return new OrderSensitivityAnalysis(Collections.<String>emptySet(), Collections.<String>emptySet());
         }
-        Set<String> forwardFailures = executeAndCollectUnexpectedFailures(cloneTests(tests));
+        boolean intendedMode = Properties.ORACLE_MODE == Properties.OracleMode.INTENDED;
+        Set<String> forwardFailures = executeAndCollectUnexpectedFailures(cloneTests(tests), intendedMode, false);
         if (isInfrastructureOrderSensitivityFailure(forwardFailures)) {
             logger.warn("Skipping reverse order-sensitivity run after forward infrastructure error: {}",
                     forwardFailures);
@@ -495,7 +765,7 @@ public abstract class JUnitAnalyzer {
         }
         List<TestCase> reverse = cloneTests(tests);
         Collections.reverse(reverse);
-        Set<String> reverseFailures = executeAndCollectUnexpectedFailures(reverse);
+        Set<String> reverseFailures = executeAndCollectUnexpectedFailures(reverse, intendedMode, true);
         return new OrderSensitivityAnalysis(forwardFailures, reverseFailures);
     }
 
@@ -598,6 +868,12 @@ public abstract class JUnitAnalyzer {
     }
 
     private static Set<String> executeAndCollectUnexpectedFailures(List<TestCase> tests) {
+        return executeAndCollectUnexpectedFailures(tests, false, false);
+    }
+
+    private static Set<String> executeAndCollectUnexpectedFailures(List<TestCase> tests,
+                                                                   boolean intendedMode,
+                                                                   boolean reversed) {
         return withCompiledSuite(tests, new CompiledSuiteCheck<Set<String>>() {
             @Override
             Set<String> notRun() {
@@ -606,20 +882,12 @@ public abstract class JUnitAnalyzer {
 
             @Override
             Set<String> noTmpDir() {
-                // Same contract as the compile filter and instability check: the
-                // order-sensitivity probe never actually ran, so record it as abandoned rather
-                // than let the caller's infrastructure-failure heuristic on "tmp-dir-error" be the
-                // only trace of it.
                 JUnitCheckState.recordIncomplete("order-sensitivity analysis: failed to create tmp dir");
                 return Collections.singleton("tmp-dir-error");
             }
 
             @Override
             Set<String> rejected() {
-                // Same reasoning as the instability check: these tests already passed the
-                // per-test compile filter, so a rejection here is the whole-suite compile unit
-                // (or its writer output) failing in a way that filter never saw, not an ordinary
-                // rejected-test verdict.
                 JUnitCheckState.recordIncomplete("order-sensitivity analysis: whole-suite compile failed unexpectedly");
                 return Collections.singleton("compilation-error");
             }
@@ -635,7 +903,8 @@ public abstract class JUnitAnalyzer {
                 if (result.wasSuccessful()) {
                     return Collections.emptySet();
                 }
-                return mapUnexpectedFailureNames(result, tests, testClasses, testMethodNames);
+                return mapUnexpectedFailureNames(result, tests, testClasses, testMethodNames,
+                        intendedMode, reversed);
             }
 
             @Override
@@ -655,7 +924,9 @@ public abstract class JUnitAnalyzer {
 
     private static Set<String> mapUnexpectedFailureNames(JUnitResult result, List<TestCase> tests,
                                                           Class<?>[] testClasses,
-                                                          List<String> testMethodNames) {
+                                                          List<String> testMethodNames,
+                                                          boolean intendedMode,
+                                                          boolean reversed) {
         Set<String> failures = new LinkedHashSet<>();
         AtomicBoolean watchdogCulpritSeen = new AtomicBoolean(false);
         for (JUnitFailure failure : result.getFailures()) {
@@ -667,7 +938,15 @@ public abstract class JUnitAnalyzer {
                     failures.add("suite-initialization");
                     break;
                 case UNSTABLE:
-                    failures.add(testName);
+                    if (intendedMode && index >= 0) {
+                        int canonicalIndex = reversed ? (tests.size() - 1 - index) : index;
+                        String outcome = failure.isAssertionError()
+                                ? IntendedTestOutcome.assertionFailure(failure).toString()
+                                : String.valueOf(failure.getExceptionClassName());
+                        failures.add("test#" + canonicalIndex + ":" + outcome);
+                    } else {
+                        failures.add(testName);
+                    }
                     break;
                 default:
                     break;

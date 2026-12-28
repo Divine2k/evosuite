@@ -309,7 +309,7 @@ public class LlmPostProcessor {
                 state = "removed_unstable";
             }
             LlmTestPostProcessor.recordAssertionLifecycle(trace.service, trace.proposal, trace.testIndex,
-                    trace.minimizationResult, state, "final_validation");
+                    trace.minimizationResult, state, "final_validation", trace.cutExecutionOutcome);
         }
     }
 
@@ -727,17 +727,28 @@ public class LlmPostProcessor {
         private final String signature;
         private final int testIndex;
         private final MinimizationResult minimizationResult;
+        private final String cutExecutionOutcome;
 
         AppliedAssertionTrace(LlmService service,
                                       AssertionProposal proposal,
                                       String signature,
                                       int testIndex,
                                       MinimizationResult minimizationResult) {
+            this(service, proposal, signature, testIndex, minimizationResult, "");
+        }
+
+        AppliedAssertionTrace(LlmService service,
+                                      AssertionProposal proposal,
+                                      String signature,
+                                      int testIndex,
+                                      MinimizationResult minimizationResult,
+                                      String cutExecutionOutcome) {
             this.service = service;
             this.proposal = proposal;
             this.signature = signature;
             this.testIndex = testIndex;
             this.minimizationResult = minimizationResult;
+            this.cutExecutionOutcome = cutExecutionOutcome == null ? "" : cutExecutionOutcome;
         }
     }
 
@@ -745,17 +756,26 @@ public class LlmPostProcessor {
         private final LlmPostProcessingParseResult.DiagnosticCode diagnosticCode;
         private final LlmPostProcessingParseResult.DiagnosticReason diagnosticReason;
         private final String message;
+        private final boolean assertionFalse;
 
         private EvaluationOutcome(LlmPostProcessingParseResult.DiagnosticCode diagnosticCode, String message) {
-            this(diagnosticCode, null, message);
+            this(diagnosticCode, null, message, false);
         }
 
         private EvaluationOutcome(LlmPostProcessingParseResult.DiagnosticCode diagnosticCode,
                                   LlmPostProcessingParseResult.DiagnosticReason diagnosticReason,
                                   String message) {
+            this(diagnosticCode, diagnosticReason, message, false);
+        }
+
+        private EvaluationOutcome(LlmPostProcessingParseResult.DiagnosticCode diagnosticCode,
+                                  LlmPostProcessingParseResult.DiagnosticReason diagnosticReason,
+                                  String message,
+                                  boolean assertionFalse) {
             this.diagnosticCode = diagnosticCode;
             this.diagnosticReason = diagnosticReason;
             this.message = message;
+            this.assertionFalse = assertionFalse;
         }
 
         static EvaluationOutcome accepted() {
@@ -776,12 +796,21 @@ public class LlmPostProcessor {
             return new EvaluationOutcome(LlmPostProcessingParseResult.DiagnosticCode.OBSERVED_EXECUTION, message);
         }
 
+        static EvaluationOutcome assertionFalse(String message) {
+            return new EvaluationOutcome(LlmPostProcessingParseResult.DiagnosticCode.OBSERVED_EXECUTION,
+                    null, message, true);
+        }
+
         static EvaluationOutcome stabilityFailure(String message) {
             return new EvaluationOutcome(LlmPostProcessingParseResult.DiagnosticCode.STABILITY_EXECUTION, message);
         }
 
         boolean isAccepted() {
             return diagnosticCode == null;
+        }
+
+        boolean isAssertionFalse() {
+            return assertionFalse;
         }
 
         LlmPostProcessingParseResult.DiagnosticCode diagnosticCode() {

@@ -264,6 +264,26 @@ class LlmTraceRecorderTest {
         assertTrue(content.contains("\"postprocessing_call_kind\":\"final_validation\""));
         assertTrue(content.contains("\"assertion_source\":\"SELECTED_CANDIDATE\""));
         assertTrue(content.contains("\"candidate_id\":\"c4\""));
+        assertFalse(content.contains("\"cut_execution_outcome\""));
+    }
+
+    @Test
+    void writesCutExecutionOutcomeOnLifecycleEventWhenPresent() throws Exception {
+        LlmConfiguration configuration = new LlmConfiguration(
+                org.evosuite.Properties.LlmProvider.OPENAI,
+                "model-1", "", "", 0.0, 256, 3, 1, 1,
+                true, tempDir, "run-lifecycle-intended");
+        LlmTraceRecorder recorder = new LlmTraceRecorder(configuration);
+
+        recorder.recordPostProcessingAssertionLifecycle(
+                new LlmTraceRecorder.PostProcessingAssertionLifecycleRecord(
+                        3, "COMPLETED", "NONE", "shipped", "final_validation",
+                        "a2", "EQUALS", "v0", "42", "", "INTENDED",
+                        "s1", "documented result", "SYNTHESIZED", "", "", "", "FAIL"));
+
+        String content = new String(Files.readAllBytes(recorder.getTraceFile()), StandardCharsets.UTF_8);
+        assertTrue(content.contains("\"assertion_intent\":\"INTENDED\""));
+        assertTrue(content.contains("\"cut_execution_outcome\":\"FAIL\""));
     }
 
     @Test
