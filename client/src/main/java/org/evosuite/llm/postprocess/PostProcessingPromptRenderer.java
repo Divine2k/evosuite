@@ -64,6 +64,7 @@ final class PostProcessingPromptRenderer {
         boolean sectionBreaks = options.features().sectionBreaks();
         boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
         boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
+        boolean exceptionOracleEnabled = options.exceptionOracleEnabled();
         StringBuilder builder = new StringBuilder();
         builder.append("Prompt version: ").append(options.promptVersion()).append('\n');
         builder.append("Target class: ").append(nullToEmpty(options.targetClass())).append('\n');
@@ -77,7 +78,7 @@ final class PostProcessingPromptRenderer {
         builder.append("Return this JSON shape with schemaVersion ")
                 .append(options.responseSchemaVersion()).append(":\n");
         appendResponseShape(builder, assertionsEnabled, testNames, variableNames,
-                comments, sectionBreaks, intendedMode);
+                comments, sectionBreaks, intendedMode, exceptionOracleEnabled);
         builder.append("\n\n");
         if (assertionsEnabled) {
             appendAssertionExamples(builder, context, options);
@@ -939,6 +940,13 @@ final class PostProcessingPromptRenderer {
         builder.append("- EQUALS/NOT_EQUALS/SAME/NOT_SAME and comparisons: assertionId, kind, expected, actual.\n");
         builder.append("- Floating EQUALS/NOT_EQUALS additionally accepts delta; scalar JSON values are normalized to "
                 + "expression strings.\n");
+        if (options.exceptionOracleEnabled()) {
+            builder.append("- EXPECT_EXCEPTION: assertionId, kind, statementId, exceptionType, optional "
+                    + "expectedMessage; never expected, actual, or delta.\n");
+            builder.append("- Example EXPECT_EXCEPTION: {\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\","
+                    + "\"statementId\":\"s1\",\"exceptionType\":\"java.lang.IllegalArgumentException\","
+                    + "\"intent\":\"INTENDED\",\"purpose\":\"null input is documented to throw\"}\n");
+        }
         if (options.evidencePolicy().includeRuntimeEvidence()) {
             for (OracleContext.CandidateFact fact : context.getCandidateFacts()) {
                 if (fact.getCandidateId() != null) {
@@ -956,6 +964,7 @@ final class PostProcessingPromptRenderer {
         int preferred = Math.min(3, maximum);
         boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
         boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
+        boolean exceptionOracleEnabled = options.exceptionOracleEnabled();
         builder.append("- Return up to ").append(maximum).append(" grounded assertions");
         if (preferred > 0) {
             builder.append("; prefer 1-").append(preferred)
@@ -986,9 +995,15 @@ final class PostProcessingPromptRenderer {
         }
         builder.append("- Call only callable members listed in the Callable members section. Those entries are the "
                 + "purity allowlist; if it says none, do not call instance methods.\n");
-        builder.append("- Assertion kind must be one of EQUALS, NOT_EQUALS, TRUE, FALSE, NULL, NOT_NULL, SAME, "
-                + "NOT_SAME, CONTAINS, NOT_CONTAINS, SIZE_EQUALS, MAP_CONTAINS_KEY, IS_EMPTY, GREATER, LESS, "
-                + "GREATER_EQUALS, LESS_EQUALS.\n");
+        if (exceptionOracleEnabled) {
+            builder.append("- Assertion kind must be one of EQUALS, NOT_EQUALS, TRUE, FALSE, NULL, NOT_NULL, SAME, "
+                    + "NOT_SAME, CONTAINS, NOT_CONTAINS, SIZE_EQUALS, MAP_CONTAINS_KEY, IS_EMPTY, GREATER, LESS, "
+                    + "GREATER_EQUALS, LESS_EQUALS, EXPECT_EXCEPTION.\n");
+        } else {
+            builder.append("- Assertion kind must be one of EQUALS, NOT_EQUALS, TRUE, FALSE, NULL, NOT_NULL, SAME, "
+                    + "NOT_SAME, CONTAINS, NOT_CONTAINS, SIZE_EQUALS, MAP_CONTAINS_KEY, IS_EMPTY, GREATER, LESS, "
+                    + "GREATER_EQUALS, LESS_EQUALS.\n");
+        }
         if (!intendedMode && includeRuntimeEvidence) {
             builder.append("- Prefer the highest-value grounded oracles, whether selected candidates or novel "
                     + "assertions. Novel assertions are especially useful for relationships between two observed SUT "
@@ -1014,21 +1029,76 @@ final class PostProcessingPromptRenderer {
             builder.append("- Derive expected return values and post-call object/collection state from the "
                     + "Documentation section, method signatures, and Callable members using the stable sN and vN "
                     + "ids.\n");
-            if (includeRuntimeEvidence) {
-                builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
-                        + "runtime observations and candidate facts may reflect bugs in the current implementation "
-                        + "and must not override documented behavior.\n");
+            if (exceptionOracleEnabled) {
+                builder.append("- Step 1 (expectedOutcome): Inspect each method or constructor call sN in order with "
+                        + "its inputs and the Documentation section, and decide whether the test should finish "
+                        + "normally (NORMAL) or throw an exception (THROWS). Set expectedOutcome to NORMAL or "
+                        + "THROWS; use UNKNOWN only as a last resort when the context is genuinely insufficient to "
+                        + "understand the intended behavior at all.\n");
+                builder.append("- Step 2 (assertions): If expectedOutcome is THROWS, emit a single EXPECT_EXCEPTION "
+                        + "assertion targeting the first call statementId sN that should throw, with its documented "
+                        + "exceptionType (and optional expectedMessage only when the documentation explicitly "
+                        + "requires a message substring). Do not emit value assertions, comments, or "
+                        + "sectionBreaksAfter for statements after that throwing sN.\n");
+                builder.append("- If expectedOutcome is NORMAL, emit value/state assertions at the end of the test "
+                        + "covering documented return values and post-call state.\n");
+                builder.append("- Represent expected exceptions ONLY with the EXPECT_EXCEPTION JSON object "
+                        + "(statementId, exceptionType, optional expectedMessage); NEVER emit JUnit assertion code "
+                        + "or Java exception handling syntax such as assertThrows, assertThrowsExactly, "
+                        + "assertDoesNotThrow, try/catch, or @Test(expected=...) in any field. EvoSuite generates "
+                        + "JUnit-version-independent try/fail/catch code automatically.\n");
+                builder.append("- For EXPECT_EXCEPTION, statementId must refer to a method or constructor call sN "
+                        + "from Generated test statements, and exceptionType must be a real, accessible "
+                        + "java.lang.Throwable class name available on the Java 8 or project classpath (prefer "
+                        + "fully qualified names such as java.lang.IllegalArgumentException or exact exception types "
+                        + "named in the documentation or throws clause). Never invent exception classes, never use "
+                        + "internal JDK types, and never use Java 9+ exception types unless explicitly declared by "
+                        + "the project or documentation.\n");
+                builder.append("- For EXPECT_EXCEPTION, omit expected, actual, and delta; expectedMessage is "
+                        + "optional and must be a plain JSON string literal when used.\n");
+                builder.append("- Keep all Java expressions in value assertions strictly Java 8 compatible (no var, "
+                        + "no lambdas, no method references, and no Java 9+ factory methods unless explicitly listed "
+                        + "in Callable members).\n");
             }
-            builder.append("- If documentation for a called member is partial or missing, rely on any available class "
-                    + "Javadoc, signatures, and callable members; if no reliable expected behavior can be determined, "
-                    + "return assertions as [] with assertionDecision NO_SAFE_ORACLE instead of guessing.\n");
+            if (includeRuntimeEvidence) {
+                if (exceptionOracleEnabled) {
+                    builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
+                            + "runtime observations, Exceptions, and candidate facts may reflect bugs in the current "
+                            + "implementation (such as a missing, extra, or wrong exception) and must not override "
+                            + "documented behavior.\n");
+                } else {
+                    builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
+                            + "runtime observations and candidate facts may reflect bugs in the current implementation "
+                            + "and must not override documented behavior.\n");
+                }
+            }
+            if (exceptionOracleEnabled) {
+                builder.append("- If documentation for a called member is partial or missing, still infer the "
+                        + "intended behavior from every available clue (class Javadoc, method/constructor names, "
+                        + "parameter and return types, throws clauses, signatures, and callable members). Treat "
+                        + "returning empty assertions ([] with assertionDecision NO_SAFE_ORACLE) strictly as a last "
+                        + "resort, only when the available context is genuinely insufficient to produce any valid "
+                        + "assertion (use expectedOutcome UNKNOWN only when normal vs. throwing cannot be determined "
+                        + "at all).\n");
+            } else {
+                builder.append("- If documentation for a called member is partial or missing, rely on any available "
+                        + "class Javadoc, signatures, and callable members; if no reliable expected behavior can be "
+                        + "determined, return assertions as [] with assertionDecision NO_SAFE_ORACLE instead of "
+                        + "guessing.\n");
+            }
             builder.append("- Assertion intent is optional and defaults to INTENDED.\n");
         } else {
             builder.append("- Assertion intent is optional and currently must be REGRESSION; do not infer "
                     + "specification-expected behavior beyond the observed SUT behavior.\n");
         }
-        builder.append("- Assertions are attached after the final test statement; do not emit placement or "
-                + "afterStatementId for assertions.\n");
+        if (exceptionOracleEnabled) {
+            builder.append("- Value/state assertions are attached after the final test statement, while "
+                    + "EXPECT_EXCEPTION wraps its target call statementId sN; do not emit placement or "
+                    + "afterStatementId for assertions.\n");
+        } else {
+            builder.append("- Assertions are attached after the final test statement; do not emit placement or "
+                    + "afterStatementId for assertions.\n");
+        }
         builder.append("- Collection assertion aliases are allowed: CONTAINS/NOT_CONTAINS may use container+element, "
                 + "SIZE_EQUALS may use target+size, MAP_CONTAINS_KEY may use map+key, and IS_EMPTY may use target.\n");
         if (includeRuntimeEvidence) {
@@ -1056,7 +1126,18 @@ final class PostProcessingPromptRenderer {
         builder.append("- Array EQUALS assertions require compatible one-dimensional array operands; do not use "
                 + "NOT_EQUALS on arrays.\n");
         builder.append("- If assertions is non-empty, set assertionDecision to PROPOSED and omit noAssertionReason.\n");
-        if (intendedMode && includeRuntimeEvidence) {
+        if (intendedMode && exceptionOracleEnabled && includeRuntimeEvidence) {
+            builder.append("- If assertions is empty (last resort only), keep expectedOutcome as NORMAL or THROWS "
+                    + "when the outcome is known (use UNKNOWN only when it cannot be determined), set "
+                    + "assertionDecision to NO_SAFE_ORACLE, and choose noAssertionReason from NO_STABLE_OBSERVATION, "
+                    + "NO_LEGAL_CALLABLE, CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, "
+                    + "MISSING_DOCUMENTATION, OTHER.\n");
+        } else if (intendedMode && exceptionOracleEnabled) {
+            builder.append("- If assertions is empty (last resort only), keep expectedOutcome as NORMAL or THROWS "
+                    + "when the outcome is known (use UNKNOWN only when it cannot be determined), set "
+                    + "assertionDecision to NO_SAFE_ORACLE, and choose noAssertionReason from NO_LEGAL_CALLABLE, "
+                    + "ONLY_SETUP_VALUES, MISSING_DOCUMENTATION, OTHER.\n");
+        } else if (intendedMode && includeRuntimeEvidence) {
             builder.append("- If assertions is empty, set assertionDecision to NO_SAFE_ORACLE and choose "
                     + "noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, "
                     + "CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, "
@@ -1084,7 +1165,7 @@ final class PostProcessingPromptRenderer {
     private static void appendResponseShape(StringBuilder builder, boolean assertionsEnabled,
                                             boolean testNames, boolean variableNames,
                                             boolean comments, boolean sectionBreaks,
-                                            boolean intendedMode) {
+                                            boolean intendedMode, boolean exceptionOracleEnabled) {
         builder.append("{\"schemaVersion\":")
                 .append(LlmPostProcessingProtocol.RESPONSE_SCHEMA_VERSION);
         if (testNames) {
@@ -1100,6 +1181,9 @@ final class PostProcessingPromptRenderer {
             builder.append(",\"sectionBreaksAfter\":[\"s0\"]");
         }
         if (assertionsEnabled) {
+            if (exceptionOracleEnabled) {
+                builder.append(",\"expectedOutcome\":\"NORMAL_or_THROWS_or_UNKNOWN\"");
+            }
             builder.append(",\"assertionDecision\":\"PROPOSED_or_NO_SAFE_ORACLE\"");
             builder.append(",\"noAssertionReason\":\"required only when assertions is empty\"");
             builder.append(",\"assertions\":[{\"assertionId\":\"a0\",\"kind\":\"TRUE\",");

@@ -148,6 +148,7 @@ final class LlmAssertionRepairer {
         }
         boolean includeRuntimeEvidence = options.evidencePolicy().includeRuntimeEvidence();
         boolean intendedMode = options.oracleMode() == Properties.OracleMode.INTENDED;
+        boolean exceptionOracleEnabled = options.exceptionOracleEnabled();
         StringBuilder builder = new StringBuilder();
         builder.append("Repair only the rejected assertion proposals below.\n");
         builder.append("Return JSON only, either an assertions array or ");
@@ -158,23 +159,58 @@ final class LlmAssertionRepairer {
         builder.append("- Return at most one corrected assertion for each input assertionId.\n");
         builder.append("- Preserve assertionId values exactly and do not introduce new IDs.\n");
         builder.append("- Do not change test names, variable names, comments, or section breaks.\n");
-        builder.append("- Use only stable variable IDs and callable members listed below.\n");
+        if (exceptionOracleEnabled) {
+            builder.append("- Use only stable statement IDs sN, variable IDs vN, and callable members listed below.\n");
+        } else {
+            builder.append("- Use only stable variable IDs and callable members listed below.\n");
+        }
         if (intendedMode) {
-            builder.append("- Derive expected values from the Documentation section and Callable members.\n");
-            if (includeRuntimeEvidence) {
-                builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
-                        + "Observations may reflect bugs in the current implementation and must not override "
-                        + "documented behavior.\n");
+            if (exceptionOracleEnabled) {
+                builder.append("- Derive expected values and expected exceptions from the Documentation section, "
+                        + "method signatures, and Callable members.\n");
+                builder.append("- For EXPECT_EXCEPTION, provide statementId (a method or constructor call sN), "
+                        + "exceptionType (a real, accessible Java 8 or project java.lang.Throwable class name), and "
+                        + "optional plain-string expectedMessage; omit expected, actual, and delta.\n");
+                builder.append("- NEVER emit JUnit assertion calls or Java exception syntax (assertThrows, "
+                        + "assertThrowsExactly, assertDoesNotThrow, try/catch, @Test(expected=...)) and keep value "
+                        + "expressions strictly Java 8 compatible.\n");
+                if (includeRuntimeEvidence) {
+                    builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
+                            + "Observations and Exceptions may reflect bugs in the current implementation and must "
+                            + "not override documented behavior.\n");
+                }
+            } else {
+                builder.append("- Derive expected values from the Documentation section and Callable members.\n");
+                if (includeRuntimeEvidence) {
+                    builder.append("- Treat the Documentation section as the source of truth for intended behavior; "
+                            + "Observations may reflect bugs in the current implementation and must not override "
+                            + "documented behavior.\n");
+                }
             }
         }
-        builder.append("- Return [] if no correction is justified.\n\n");
+        if (exceptionOracleEnabled) {
+            builder.append("- Return [] only as a last resort when the available context truly does not justify any "
+                    + "valid correction.\n\n");
+        } else {
+            builder.append("- Return [] if no correction is justified.\n\n");
+        }
         builder.append("Rejected assertions:\n");
-        appendRejectedAssertions(builder, candidates, includeRuntimeEvidence, intendedMode);
+        appendRejectedAssertions(builder, candidates, includeRuntimeEvidence, intendedMode, exceptionOracleEnabled);
         Set<String> relevantVariableIds = relevantVariableIds(candidates);
+        Set<String> contextVariableIds =
+                exceptionOracleEnabled && hasCandidateWithoutVariableIds(candidates)
+                        ? null
+                        : relevantVariableIds;
         if (includeRuntimeEvidence) {
+            if (exceptionOracleEnabled) {
+                builder.append("\nGenerated test statements:\n");
+                builder.append(PostProcessingPromptRenderer.annotatedText(context, options));
+                builder.append("\nExceptions:\n");
+                builder.append(PostProcessingPromptRenderer.exceptionText(context));
+            }
             builder.append("\nObservations:\n");
             builder.append(PostProcessingPromptRenderer.observationText(
-                    context, relevantVariableIds, options));
+                    context, contextVariableIds, options));
         } else {
             builder.append("\nGenerated test statements:\n");
             builder.append(PostProcessingPromptRenderer.annotatedText(context, options));
@@ -185,24 +221,30 @@ final class LlmAssertionRepairer {
         }
         builder.append("\nCallable members:\n");
         builder.append(PostProcessingPromptRenderer.callableMemberText(
-                context, relevantVariableIds, options));
+                context, contextVariableIds, options));
         builder.append("\nSupported kinds: EQUALS, NOT_EQUALS, TRUE, FALSE, NULL, NOT_NULL, SAME, NOT_SAME, ");
         builder.append("CONTAINS, NOT_CONTAINS, SIZE_EQUALS, MAP_CONTAINS_KEY, IS_EMPTY, ");
-        builder.append("GREATER, LESS, GREATER_EQUALS, LESS_EQUALS\n");
+        if (exceptionOracleEnabled) {
+            builder.append("GREATER, LESS, GREATER_EQUALS, LESS_EQUALS, EXPECT_EXCEPTION\n");
+        } else {
+            builder.append("GREATER, LESS, GREATER_EQUALS, LESS_EQUALS\n");
+        }
         return builder.toString();
     }
 
     private static void appendRejectedAssertions(StringBuilder builder,
                                                  List<RejectedAssertion> candidates,
                                                  boolean includeRuntimeEvidence,
-                                                 boolean intendedMode) {
+                                                 boolean intendedMode,
+                                                 boolean exceptionOracleEnabled) {
         for (RejectedAssertion candidate : candidates) {
             builder.append("- ").append(candidate.getAssertionId()).append(": ");
             builder.append(candidate.getRawJson()).append('\n');
             for (String diagnostic : candidate.getDiagnostics(includeRuntimeEvidence)) {
                 builder.append("  diagnostic: ").append(diagnostic).append('\n');
             }
-            for (String correction : candidate.getCorrections(includeRuntimeEvidence, intendedMode)) {
+            for (String correction : candidate.getCorrections(
+                    includeRuntimeEvidence, intendedMode, exceptionOracleEnabled)) {
                 builder.append("  correction: ").append(correction).append('\n');
             }
         }
@@ -214,6 +256,18 @@ final class LlmAssertionRepairer {
             relevantVariableIds.addAll(candidate.getRelevantVariableIds());
         }
         return relevantVariableIds;
+    }
+
+    private static boolean hasCandidateWithoutVariableIds(List<RejectedAssertion> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return true;
+        }
+        for (RejectedAssertion candidate : candidates) {
+            if (candidate != null && candidate.getRelevantVariableIds().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String normalizeRepairResponse(String rawResponse) {
@@ -265,7 +319,6 @@ final class LlmAssertionRepairer {
         private final List<String> diagnostics = new ArrayList<>();
         private final List<LlmPostProcessingParseResult.Diagnostic> rawDiagnostics = new ArrayList<>();
         private final List<DiagnosticEntry> diagnosticEntries = new ArrayList<>();
-        private final Set<String> corrections = new LinkedHashSet<>();
         private final Set<String> relevantVariableIds = new LinkedHashSet<>();
         private boolean nonRepairable;
 
@@ -308,16 +361,20 @@ final class LlmAssertionRepairer {
         }
 
         Set<String> getCorrections() {
-            return Collections.unmodifiableSet(corrections);
+            return getCorrections(true, false, false);
         }
 
         Set<String> getCorrections(boolean includeRuntimeEvidence, boolean intendedMode) {
-            if (includeRuntimeEvidence && !intendedMode) {
-                return Collections.unmodifiableSet(corrections);
-            }
+            return getCorrections(includeRuntimeEvidence, intendedMode, false);
+        }
+
+        Set<String> getCorrections(boolean includeRuntimeEvidence,
+                                   boolean intendedMode,
+                                   boolean exceptionOracleEnabled) {
             Set<String> result = new LinkedHashSet<>();
             for (LlmPostProcessingParseResult.Diagnostic diagnostic : rawDiagnostics) {
-                result.add(correctionTemplate(diagnostic, includeRuntimeEvidence, intendedMode));
+                result.add(correctionTemplate(
+                        diagnostic, includeRuntimeEvidence, intendedMode, exceptionOracleEnabled));
             }
             return Collections.unmodifiableSet(result);
         }
@@ -343,7 +400,6 @@ final class LlmAssertionRepairer {
             diagnostics.add(formatted);
             diagnosticEntries.add(new DiagnosticEntry(diagnostic, formatted));
             collectVariableIds(formatted, relevantVariableIds);
-            corrections.add(correctionTemplate(diagnostic, true, false));
         }
 
         void markNonRepairable() {
@@ -377,7 +433,8 @@ final class LlmAssertionRepairer {
 
     private static String correctionTemplate(LlmPostProcessingParseResult.Diagnostic diagnostic,
                                              boolean includeRuntimeEvidence,
-                                             boolean intendedMode) {
+                                             boolean intendedMode,
+                                             boolean exceptionOracleEnabled) {
         String message = diagnostic.getMessage() == null ? "" : diagnostic.getMessage().toLowerCase();
         String path = diagnostic.getPath() == null ? "" : diagnostic.getPath();
         switch (diagnostic.getCode()) {
@@ -393,6 +450,25 @@ final class LlmAssertionRepairer {
                         : "Correct the expected value from the stable observation, or return no repair if the "
                                 + "observation does not justify it.";
             case INVALID_FIELD:
+                if (message.contains("unknown field")
+                        || (!message.contains("delta")
+                        && (message.contains("not allowed") || message.contains("forbidden")))) {
+                    return "Remove the disallowed field named by the diagnostic and keep all valid fields unchanged.";
+                }
+                if (exceptionOracleEnabled) {
+                    if (path.endsWith(".exceptionType") || message.contains("throwable")
+                            || message.contains("exceptiontype")) {
+                        return "Replace exceptionType with a real, accessible Java 8 or project java.lang.Throwable "
+                                + "class name.";
+                    }
+                    if (path.endsWith(".statementId") || message.contains("statementid")) {
+                        return "Replace statementId with a method or constructor call sN from Generated test "
+                                + "statements.";
+                    }
+                    if (path.endsWith(".expectedMessage") || message.contains("expectedmessage")) {
+                        return "Use a plain JSON string literal for expectedMessage, or omit expectedMessage.";
+                    }
+                }
                 if (message.contains("type") || message.contains("compatible") || message.contains("numeric")
                         || message.contains("boolean") || message.contains("reference")) {
                     return includeRuntimeEvidence

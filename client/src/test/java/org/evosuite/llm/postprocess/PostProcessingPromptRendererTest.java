@@ -60,6 +60,7 @@ class PostProcessingPromptRendererTest {
     private boolean originalIncludeMethodJavadoc;
     private boolean originalIncludeMethodComments;
     private boolean originalIncludeRuntimeEvidence;
+    private boolean originalExceptionOracleEnabled;
     private int originalMaxDocumentationChars;
     private String originalTargetClass;
 
@@ -75,6 +76,7 @@ class PostProcessingPromptRendererTest {
         originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
         originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
         originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+        originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
         originalMaxDocumentationChars = Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS;
         originalTargetClass = Properties.TARGET_CLASS;
     }
@@ -91,6 +93,7 @@ class PostProcessingPromptRendererTest {
         Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
         Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
         Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+        Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
         Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = originalMaxDocumentationChars;
         Properties.TARGET_CLASS = originalTargetClass;
     }
@@ -380,6 +383,126 @@ class PostProcessingPromptRendererTest {
         assertTrue(userPrompt.contains("Assertion intent is optional and defaults to INTENDED."));
         assertTrue(userPrompt.contains("choose noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, THROWING_TEST, CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, MISSING_DOCUMENTATION, OTHER."));
         assertFalse(userPrompt.contains("do not infer specification-expected behavior"));
+    }
+
+    @Test
+    void intendedMode_exceptionOracleEnabledIncludesTwoStepSchemaJava8GuardsAndLastResortGuidance() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+        String userPrompt = PostProcessingPromptRenderer.build(context, true, options)
+                .getMessages().get(1).getContent();
+
+        int expectedOutcomeIndex = userPrompt.indexOf("\"expectedOutcome\":\"NORMAL_or_THROWS_or_UNKNOWN\"");
+        int decisionIndex = userPrompt.indexOf("\"assertionDecision\":\"PROPOSED_or_NO_SAFE_ORACLE\"");
+        int assertionsIndex = userPrompt.indexOf("\"assertions\":[");
+        assertTrue(expectedOutcomeIndex > 0);
+        assertTrue(expectedOutcomeIndex < decisionIndex);
+        assertTrue(decisionIndex < assertionsIndex);
+
+        assertTrue(userPrompt.contains("EXPECT_EXCEPTION: assertionId, kind, statementId, exceptionType, optional expectedMessage; never expected, actual, or delta."));
+        assertTrue(userPrompt.contains("Example EXPECT_EXCEPTION: {\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s1\",\"exceptionType\":\"java.lang.IllegalArgumentException\""));
+        assertTrue(userPrompt.contains("GREATER_EQUALS, LESS_EQUALS, EXPECT_EXCEPTION."));
+        assertTrue(userPrompt.contains("Step 1 (expectedOutcome):"));
+        assertTrue(userPrompt.contains("Step 2 (assertions):"));
+        assertTrue(userPrompt.contains("NEVER emit JUnit assertion code or Java exception handling syntax such as assertThrows"));
+        assertTrue(userPrompt.contains("JUnit-version-independent try/fail/catch code automatically."));
+        assertTrue(userPrompt.contains("Java 8 or project classpath"));
+        assertTrue(userPrompt.contains("strictly Java 8 compatible"));
+        assertTrue(userPrompt.contains("strictly as a last resort"));
+        assertTrue(userPrompt.contains("keep expectedOutcome as NORMAL or THROWS when the outcome is known"));
+        assertFalse(userPrompt.contains("set expectedOutcome to UNKNOWN"));
+        assertTrue(userPrompt.contains("Value/state assertions are attached after the final test statement, while EXPECT_EXCEPTION wraps its target call statementId sN"));
+        assertTrue(userPrompt.contains("choose noAssertionReason from NO_LEGAL_CALLABLE, ONLY_SETUP_VALUES, MISSING_DOCUMENTATION, OTHER."));
+        assertFalse(userPrompt.contains("THROWING_TEST"));
+        assertFalse(userPrompt.contains("- Assertions are attached after the final test statement;"));
+        assertFalse(userPrompt.contains("Exceptions:\n"));
+        assertFalse(userPrompt.contains("Observations:\n"));
+    }
+
+    @Test
+    void intendedMode_exceptionOracleEnabledWithRuntimeEvidencePrioritizesDocumentationOverExceptions()
+            throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+        String userPrompt = PostProcessingPromptRenderer.build(context, true, options)
+                .getMessages().get(1).getContent();
+
+        assertTrue(userPrompt.contains("Exceptions:\n"));
+        assertTrue(userPrompt.contains("runtime observations, Exceptions, and candidate facts may reflect bugs in the current implementation"));
+        assertTrue(userPrompt.contains("choose noAssertionReason from NO_STABLE_OBSERVATION, NO_LEGAL_CALLABLE, CANDIDATE_REDUNDANCY, ONLY_SETUP_VALUES, TRUNCATED_OBSERVATION, MISSING_DOCUMENTATION, OTHER."));
+        assertFalse(userPrompt.contains("THROWING_TEST"));
+    }
+
+    @Test
+    void intendedMode_exceptionOracleDisabledAndRegressionModeKeepPromptUnchanged() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions valueOnlyOptions = PostProcessingOptions.fromProperties();
+        OracleContext valueOnlyContext = buildIntendedOracleContext(valueOnlyOptions);
+        String valueOnlyPrompt = PostProcessingPromptRenderer.build(valueOnlyContext, true, valueOnlyOptions)
+                .getMessages().get(1).getContent();
+
+        assertFalse(valueOnlyPrompt.contains("expectedOutcome"));
+        assertFalse(valueOnlyPrompt.contains("EXPECT_EXCEPTION"));
+        assertTrue(valueOnlyPrompt.contains("THROWING_TEST"));
+        assertTrue(valueOnlyPrompt.contains("- Assertions are attached after the final test statement;"));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        PostProcessingOptions regressionOffOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionOffContext = buildIntendedOracleContext(regressionOffOptions);
+        String regressionOffPrompt = PostProcessingPromptRenderer.build(
+                regressionOffContext, true, regressionOffOptions).getMessages().get(1).getContent();
+
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        PostProcessingOptions regressionOnOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionOnContext = buildIntendedOracleContext(regressionOnOptions);
+        String regressionOnPrompt = PostProcessingPromptRenderer.build(
+                regressionOnContext, true, regressionOnOptions).getMessages().get(1).getContent();
+
+        assertEquals(regressionOffPrompt, regressionOnPrompt);
+        assertFalse(regressionOnPrompt.contains("expectedOutcome"));
+        assertFalse(regressionOnPrompt.contains("EXPECT_EXCEPTION"));
+    }
+
+    @Test
+    void intendedMode_exceptionOracleEnabledOmitsExpectedOutcomeWhenAssertionsDisabled() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
+        Properties.TARGET_CLASS = "org.example.Calculator";
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = buildIntendedOracleContext(options);
+        String userPrompt = PostProcessingPromptRenderer.build(context, false, options)
+                .getMessages().get(1).getContent();
+
+        assertFalse(userPrompt.contains("expectedOutcome"));
+        assertFalse(userPrompt.contains("EXPECT_EXCEPTION"));
+        assertTrue(userPrompt.contains("Assertions are disabled for this test; omit the assertions field."));
     }
 
     @Test

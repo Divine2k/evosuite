@@ -53,6 +53,7 @@ class LlmAssertionRepairerTest {
     private boolean originalIncludeMethodJavadoc;
     private boolean originalIncludeMethodComments;
     private boolean originalIncludeRuntimeEvidence;
+    private boolean originalExceptionOracleEnabled;
     private int originalMaxDocumentationChars;
 
     @BeforeEach
@@ -62,6 +63,7 @@ class LlmAssertionRepairerTest {
         originalIncludeMethodJavadoc = Properties.INCLUDE_METHOD_JAVADOC;
         originalIncludeMethodComments = Properties.INCLUDE_METHOD_COMMENTS;
         originalIncludeRuntimeEvidence = Properties.INCLUDE_RUNTIME_EVIDENCE;
+        originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
         originalMaxDocumentationChars = Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS;
     }
 
@@ -72,6 +74,7 @@ class LlmAssertionRepairerTest {
         Properties.INCLUDE_METHOD_JAVADOC = originalIncludeMethodJavadoc;
         Properties.INCLUDE_METHOD_COMMENTS = originalIncludeMethodComments;
         Properties.INCLUDE_RUNTIME_EVIDENCE = originalIncludeRuntimeEvidence;
+        Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
         Properties.LLM_POSTPROCESSING_MAX_DOCUMENTATION_CHARS = originalMaxDocumentationChars;
     }
 
@@ -397,6 +400,214 @@ class LlmAssertionRepairerTest {
         assertTrue(repairPrompt.contains(LlmPostProcessingProtocol.DOCUMENTATION_TRUNCATED_MARKER), repairPrompt);
     }
 
+    @Test
+    void intendedModeExceptionOracleRepairPromptIncludesExpectExceptionRulesAndStatements() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        OracleContext context = intendedRepairContext(options);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"NOT_NULL\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult parsed = LlmPostProcessingResponseParser.parse(
+                raw, context.toParseContext());
+        List<LlmPostProcessingParseResult.Diagnostic> diagnostics = Arrays.asList(
+                new LlmPostProcessingParseResult.Diagnostic(
+                        LlmPostProcessingParseResult.DiagnosticCode.INVALID_FIELD,
+                        "assertions[a0].exceptionType", "Unknown exception type"),
+                new LlmPostProcessingParseResult.Diagnostic(
+                        LlmPostProcessingParseResult.DiagnosticCode.INVALID_FIELD,
+                        "assertions[a0].statementId", "Statement is not a callable statement"),
+                new LlmPostProcessingParseResult.Diagnostic(
+                        LlmPostProcessingParseResult.DiagnosticCode.INVALID_FIELD,
+                        "assertions[a0].expectedMessage", "Expected string literal"));
+        List<LlmAssertionRepairer.RejectedAssertion> rejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        parsed, new LlmPostProcessingResponse(), diagnostics);
+
+        String repairPrompt = LlmAssertionRepairer.buildRepairMessages(context, rejected, options)
+                .get(1).getContent();
+
+        assertTrue(repairPrompt.contains("stable statement IDs sN, variable IDs vN"));
+        assertTrue(repairPrompt.contains("Derive expected values and expected exceptions from the Documentation section"));
+        assertTrue(repairPrompt.contains("For EXPECT_EXCEPTION, provide statementId"));
+        assertTrue(repairPrompt.contains("NEVER emit JUnit assertion calls or Java exception syntax (assertThrows"));
+        assertTrue(repairPrompt.contains("Observations and Exceptions may reflect bugs"));
+        assertTrue(repairPrompt.contains("Return [] only as a last resort"));
+        assertTrue(repairPrompt.contains("\nGenerated test statements:\n"));
+        assertTrue(repairPrompt.contains("\nExceptions:\n"));
+        assertTrue(repairPrompt.contains("\nObservations:\n"));
+        assertTrue(repairPrompt.contains("\nDocumentation:\n"));
+        assertTrue(repairPrompt.contains("GREATER, LESS, GREATER_EQUALS, LESS_EQUALS, EXPECT_EXCEPTION\n"));
+        assertTrue(repairPrompt.contains("Replace exceptionType with a real, accessible Java 8 or project java.lang.Throwable class name."));
+        assertTrue(repairPrompt.contains("Replace statementId with a method or constructor call sN from Generated test statements."));
+        assertTrue(repairPrompt.contains("Use a plain JSON string literal for expectedMessage, or omit expectedMessage."));
+    }
+
+    @Test
+    void exceptionOracleDisabledInRegressionAndValueOnlyIntendedModesOmitsExpectExceptionFromRepairPrompt()
+            throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+
+        PostProcessingOptions valueOnlyOptions = PostProcessingOptions.fromProperties();
+        OracleContext valueOnlyContext = intendedRepairContext(valueOnlyOptions);
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"TRUE\",\"actual\":\"v0\"}]}";
+        LlmPostProcessingParseResult valueOnlyParsed = LlmPostProcessingResponseParser.parse(
+                raw, valueOnlyContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> valueOnlyRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        valueOnlyParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String valueOnlyPrompt = LlmAssertionRepairer.buildRepairMessages(
+                valueOnlyContext, valueOnlyRejected, valueOnlyOptions).get(1).getContent();
+        assertFalse(valueOnlyPrompt.contains("EXPECT_EXCEPTION"));
+        assertFalse(valueOnlyPrompt.contains("\nGenerated test statements:\n"));
+        assertFalse(valueOnlyPrompt.contains("\nExceptions:\n"));
+        assertTrue(valueOnlyPrompt.contains("Return [] if no correction is justified."));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        PostProcessingOptions regressionOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionContext = intendedRepairContext(regressionOptions);
+        LlmPostProcessingParseResult regressionParsed = LlmPostProcessingResponseParser.parse(
+                raw, regressionContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> regressionRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        regressionParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String regressionPrompt = LlmAssertionRepairer.buildRepairMessages(
+                regressionContext, regressionRejected, regressionOptions).get(1).getContent();
+        assertFalse(regressionPrompt.contains("EXPECT_EXCEPTION"));
+        assertFalse(regressionPrompt.contains("\nGenerated test statements:\n"));
+        assertFalse(regressionPrompt.contains("\nExceptions:\n"));
+        assertTrue(regressionPrompt.contains("Return [] if no correction is justified."));
+    }
+
+    @Test
+    void exceptionFieldCorrectionHintsAreNotEmittedWhenExceptionOracleIsDisabled() throws Exception {
+        String raw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"NOT_NULL\",\"actual\":\"v0\",\"statementId\":\"s0\","
+                + "\"exceptionType\":\"java.lang.IllegalArgumentException\","
+                + "\"expectedMessage\":\"boom\"}]}";
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+        PostProcessingOptions regressionOptions = PostProcessingOptions.fromProperties();
+        OracleContext regressionContext = intendedRepairContext(regressionOptions);
+        LlmPostProcessingParseResult regressionParsed = LlmPostProcessingResponseParser.parse(
+                raw, regressionContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> regressionRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        regressionParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String regressionPrompt = LlmAssertionRepairer.buildRepairMessages(
+                regressionContext, regressionRejected, regressionOptions).get(1).getContent();
+        assertTrue(regressionPrompt.contains("Remove the disallowed field named by the diagnostic"));
+        assertFalse(regressionPrompt.contains("Replace exceptionType with"));
+        assertFalse(regressionPrompt.contains("Replace statementId with"));
+        assertFalse(regressionPrompt.contains("Use a plain JSON string literal for expectedMessage"));
+        assertFalse(regressionPrompt.contains("exact required type shown in observations"));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+        PostProcessingOptions valueOnlyOptions = PostProcessingOptions.fromProperties();
+        OracleContext valueOnlyContext = intendedRepairContext(valueOnlyOptions);
+        LlmPostProcessingParseResult valueOnlyParsed = LlmPostProcessingResponseParser.parse(
+                raw, valueOnlyContext.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> valueOnlyRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        valueOnlyParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+
+        String valueOnlyPrompt = LlmAssertionRepairer.buildRepairMessages(
+                valueOnlyContext, valueOnlyRejected, valueOnlyOptions).get(1).getContent();
+        assertTrue(valueOnlyPrompt.contains("Remove the disallowed field named by the diagnostic"));
+        assertFalse(valueOnlyPrompt.contains("Replace exceptionType with"));
+        assertFalse(valueOnlyPrompt.contains("Replace statementId with"));
+        assertFalse(valueOnlyPrompt.contains("Use a plain JSON string literal for expectedMessage"));
+    }
+
+    @Test
+    void rejectedExpectExceptionWithoutVariableIdsStillReceivesCallableMembersAndObservations() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.INCLUDE_CLASS_JAVADOC = true;
+        Properties.INCLUDE_METHOD_JAVADOC = true;
+        Properties.INCLUDE_METHOD_COMMENTS = true;
+        Properties.INCLUDE_RUNTIME_EVIDENCE = true;
+
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        DefaultTestCase test = new DefaultTestCase();
+        MethodStatement firstCall = new MethodStatement(
+                test,
+                new GenericMethod(
+                        RepairRuntimeTypeFixture.class.getMethod("status"),
+                        RepairRuntimeTypeFixture.class),
+                null,
+                Collections.emptyList());
+        test.addStatement(firstCall);
+        MethodStatement secondCall = new MethodStatement(
+                test,
+                new GenericMethod(
+                        RepairRuntimeTypeFixture.class.getMethod("label"),
+                        RepairRuntimeTypeFixture.class),
+                null,
+                Collections.emptyList());
+        test.addStatement(secondCall);
+
+        ExecutionResult result = new ExecutionResult(test);
+        Scope scope = new Scope();
+        scope.setObject(firstCall.getReturnValue(), "buggy");
+        scope.setObject(secondCall.getReturnValue(), "ok");
+        result.setFinalScope(scope);
+        result.reportNewThrownException(1, new IllegalStateException("buggy runtime boom"));
+
+        OracleContext context = OracleContext.from(test, result, Collections.emptyList(), options);
+
+        String exceptionOnlyRaw = "{\"schemaVersion\":2,\"assertions\":[{\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s1\",\"exceptionType\":\"NoSuchException\"}]}";
+        LlmPostProcessingParseResult exceptionOnlyParsed = LlmPostProcessingResponseParser.parse(
+                exceptionOnlyRaw, context.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> exceptionOnlyRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        exceptionOnlyParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+        assertEquals(1, exceptionOnlyRejected.size());
+        assertTrue(exceptionOnlyRejected.get(0).getRelevantVariableIds().isEmpty());
+
+        String exceptionOnlyPrompt = LlmAssertionRepairer.buildRepairMessages(
+                context, exceptionOnlyRejected, options).get(1).getContent();
+        assertTrue(exceptionOnlyPrompt.contains("\nExceptions:\n"));
+        assertTrue(exceptionOnlyPrompt.contains("java.lang.IllegalStateException"));
+        assertFalse(exceptionOnlyPrompt.contains("\nObservations:\nnone\n"));
+        assertFalse(exceptionOnlyPrompt.contains("\nCallable members:\nnone\n"));
+        assertTrue(exceptionOnlyPrompt.contains("s1 v1 provenance="));
+        assertTrue(exceptionOnlyPrompt.contains("v1->java.lang.String"));
+
+        String mixedRaw = "{\"schemaVersion\":2,\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"TRUE\",\"actual\":\"v0\"},"
+                + "{\"assertionId\":\"a1\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s1\","
+                + "\"exceptionType\":\"NoSuchException\"}]}";
+        LlmPostProcessingParseResult mixedParsed = LlmPostProcessingResponseParser.parse(
+                mixedRaw, context.toParseContext());
+        List<LlmAssertionRepairer.RejectedAssertion> mixedRejected =
+                LlmAssertionRepairer.collectRepairableRejectedAssertions(
+                        mixedParsed, new LlmPostProcessingResponse(), Collections.emptyList());
+        assertEquals(2, mixedRejected.size());
+
+        String mixedPrompt = LlmAssertionRepairer.buildRepairMessages(
+                context, mixedRejected, options).get(1).getContent();
+        assertTrue(mixedPrompt.contains("s1 v1 provenance="));
+        assertTrue(mixedPrompt.contains("v1->java.lang.String"));
+    }
+
     private static OracleContext intendedRepairContext(PostProcessingOptions options) throws Exception {
         DefaultTestCase test = new DefaultTestCase();
         MethodStatement statement = new MethodStatement(
@@ -444,6 +655,10 @@ class LlmAssertionRepairerTest {
     public static final class RepairRuntimeTypeFixture {
         public static Object status() {
             return "buggy";
+        }
+
+        public static String label() {
+            return "ok";
         }
     }
 }
