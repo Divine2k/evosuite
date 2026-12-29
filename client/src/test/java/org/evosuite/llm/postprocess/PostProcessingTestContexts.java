@@ -87,4 +87,15 @@ final class PostProcessingTestContexts {
                 observedCandidateKeys, setupInputVariableIds, variableTypes,
                 selectableCandidates, PostProcessingOptions.fromProperties());
     }
+
+    static LlmPostProcessingResponseParser.ParseContext contextWithCallableStatements(
+            Set<String> statementIds, Set<String> callableStatementIds,
+            Set<String> variableIds,
+            Set<LlmPostProcessingResponseParser.CallableMethod> callableMethods) {
+        return LlmPostProcessingResponseParser.context(statementIds, callableStatementIds, variableIds,
+                callableMethods, Collections.<String>emptySet(), Collections.<String>emptySet(),
+                Collections.<String, String>emptyMap(),
+                Collections.<String, LlmPostProcessingResponseParser.SelectableCandidate>emptyMap(),
+                PostProcessingOptions.fromProperties());
+    }
 }

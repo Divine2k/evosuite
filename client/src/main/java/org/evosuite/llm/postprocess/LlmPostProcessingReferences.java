@@ -20,11 +20,14 @@
 package org.evosuite.llm.postprocess;
 
 import org.evosuite.testcase.TestCase;
+import org.evosuite.testcase.statements.ConstructorStatement;
+import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.Statement;
 import org.evosuite.testcase.variable.VariableReference;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -36,41 +39,47 @@ public final class LlmPostProcessingReferences {
     private final Map<String, Integer> statementPositions;
     private final Map<String, Integer> variablePositions;
     private final Set<String> statementIds;
+    private final Set<String> callableStatementIds;
     private final Set<String> variableIds;
 
     private LlmPostProcessingReferences(Map<String, Integer> statementPositions,
+                                        Set<String> callableStatementIds,
                                         Map<String, Integer> variablePositions) {
         this.statementPositions = Collections.unmodifiableMap(new LinkedHashMap<>(statementPositions));
+        this.callableStatementIds = Collections.unmodifiableSet(new LinkedHashSet<>(callableStatementIds));
         this.variablePositions = Collections.unmodifiableMap(new LinkedHashMap<>(variablePositions));
         this.statementIds = this.statementPositions.keySet();
         this.variableIds = this.variablePositions.keySet();
     }
 
-    /**
-     * Assigns statement ids and variable ids to the statements of a test, by position.
-     *
-     * @param test the finalized test case, may be null
-     * @return the references of the test; empty if the test is null
-     */
     public static LlmPostProcessingReferences from(TestCase test) {
         Map<String, Integer> statementPositions = new LinkedHashMap<>();
+        Set<String> callableStatementIds = new LinkedHashSet<>();
         Map<String, Integer> variablePositions = new LinkedHashMap<>();
         if (test == null) {
-            return new LlmPostProcessingReferences(statementPositions, variablePositions);
+            return new LlmPostProcessingReferences(statementPositions, callableStatementIds, variablePositions);
         }
 
         for (int position = 0; position < test.size(); position++) {
             Statement statement = test.getStatement(position);
-            statementPositions.put(statementId(position), position);
+            String id = statementId(position);
+            statementPositions.put(id, position);
+            if (statement instanceof MethodStatement || statement instanceof ConstructorStatement) {
+                callableStatementIds.add(id);
+            }
             if (isNameableReturnValue(statement, position)) {
                 variablePositions.put(variableId(position), position);
             }
         }
-        return new LlmPostProcessingReferences(statementPositions, variablePositions);
+        return new LlmPostProcessingReferences(statementPositions, callableStatementIds, variablePositions);
     }
 
     public Set<String> getStatementIds() {
         return statementIds;
+    }
+
+    public Set<String> getCallableStatementIds() {
+        return callableStatementIds;
     }
 
     public Set<String> getVariableIds() {
@@ -79,6 +88,10 @@ public final class LlmPostProcessingReferences {
 
     public boolean hasStatementId(String statementId) {
         return statementPositions.containsKey(statementId);
+    }
+
+    public boolean hasCallableStatementId(String statementId) {
+        return callableStatementIds.contains(statementId);
     }
 
     public boolean hasVariableId(String variableId) {
@@ -138,7 +151,7 @@ public final class LlmPostProcessingReferences {
 
     LlmPostProcessingResponseParser.ParseContext toParseContext(PostProcessingOptions options) {
         return LlmPostProcessingResponseParser.context(
-                getStatementIds(), getVariableIds(),
+                getStatementIds(), getCallableStatementIds(), getVariableIds(),
                 Collections.<LlmPostProcessingResponseParser.CallableMethod>emptySet(),
                 Collections.<String>emptySet(), Collections.<String>emptySet(),
                 Collections.<String, String>emptyMap(),

@@ -194,6 +194,12 @@ final class PostProcessingAssertionValidator {
                 LlmPostProcessingReferences references,
                 Scope finalScope,
                 PostProcessingOptions options) {
+            if (proposal != null
+                    && proposal.getKind() == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION) {
+                return LlmPostProcessor.EvaluationOutcome.safetyFailure(
+                        LlmPostProcessingParseResult.DiagnosticCode.UNSUPPORTED_KIND,
+                        "EXPECT_EXCEPTION validation is not yet implemented");
+            }
             try {
                 TemplateCodeAssertion assertion = LlmPostProcessingEditApplier
                         .toTemplateAssertionForValidation(proposal, references);

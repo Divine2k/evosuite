@@ -608,6 +608,72 @@ class LlmAssertionRepairerTest {
         assertTrue(mixedPrompt.contains("v1->java.lang.String"));
     }
 
+    @Test
+    void mergeAcceptedAndRepairedAssertionsEnforcesExpectedOutcomeSingleExceptionAndNoMixing() {
+        LlmPostProcessingResponse.AssertionProposal valueProposal =
+                new LlmPostProcessingResponse.AssertionProposal(
+                        "a0", LlmPostProcessingResponse.AssertionKind.NOT_NULL, null, "v0", null, "non-null");
+        LlmPostProcessingResponse.AssertionProposal secondValueProposal =
+                new LlmPostProcessingResponse.AssertionProposal(
+                        "a3", LlmPostProcessingResponse.AssertionKind.TRUE, null, "v1", null, "flag");
+        LlmPostProcessingResponse.AssertionProposal exceptionProposal =
+                LlmPostProcessingResponse.AssertionProposal.expectException(
+                        "a1", "s1", "java.lang.IllegalArgumentException", null, "throws", "INTENDED");
+        LlmPostProcessingResponse.AssertionProposal secondExceptionProposal =
+                LlmPostProcessingResponse.AssertionProposal.expectException(
+                        "a2", "s2", "java.lang.IllegalStateException", null, "throws", "INTENDED");
+
+        LlmPostProcessingResponse acceptedNormal = new LlmPostProcessingResponse();
+        acceptedNormal.setExpectedOutcome("NORMAL");
+        acceptedNormal.addAssertion(valueProposal);
+        LlmPostProcessingResponse repairedException = new LlmPostProcessingResponse();
+        repairedException.addAssertion(exceptionProposal);
+        List<LlmPostProcessingParseResult.Diagnostic> normalDiagnostics = new java.util.ArrayList<>();
+        LlmPostProcessingResponse mergedNormal = LlmTestPostProcessor.mergeAcceptedAndRepairedAssertions(
+                acceptedNormal, repairedException, 5, normalDiagnostics);
+        assertEquals(1, mergedNormal.getAssertions().size());
+        assertEquals("a0", mergedNormal.getAssertions().get(0).getAssertionId());
+        assertEquals(1, normalDiagnostics.size());
+
+        LlmPostProcessingResponse acceptedThrows = new LlmPostProcessingResponse();
+        acceptedThrows.setExpectedOutcome("THROWS");
+        LlmPostProcessingResponse repairedValueAndTwoExceptions = new LlmPostProcessingResponse();
+        repairedValueAndTwoExceptions.addAssertion(valueProposal);
+        repairedValueAndTwoExceptions.addAssertion(exceptionProposal);
+        repairedValueAndTwoExceptions.addAssertion(secondExceptionProposal);
+        List<LlmPostProcessingParseResult.Diagnostic> throwsDiagnostics = new java.util.ArrayList<>();
+        LlmPostProcessingResponse mergedThrows = LlmTestPostProcessor.mergeAcceptedAndRepairedAssertions(
+                acceptedThrows, repairedValueAndTwoExceptions, 5, throwsDiagnostics);
+        assertEquals(1, mergedThrows.getAssertions().size());
+        assertEquals(LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION,
+                mergedThrows.getAssertions().get(0).getKind());
+        assertEquals("a1", mergedThrows.getAssertions().get(0).getAssertionId());
+        assertEquals(2, throwsDiagnostics.size());
+
+        LlmPostProcessingResponse acceptedUnknown = new LlmPostProcessingResponse();
+        acceptedUnknown.setExpectedOutcome("UNKNOWN");
+        List<LlmPostProcessingParseResult.Diagnostic> unknownDiagnostics = new java.util.ArrayList<>();
+        LlmPostProcessingResponse mergedUnknown = LlmTestPostProcessor.mergeAcceptedAndRepairedAssertions(
+                acceptedUnknown, repairedValueAndTwoExceptions, 5, unknownDiagnostics);
+        assertTrue(mergedUnknown.getAssertions().isEmpty());
+        assertEquals(3, unknownDiagnostics.size());
+
+        LlmPostProcessingResponse acceptedNoOutcomeWithValue = new LlmPostProcessingResponse();
+        acceptedNoOutcomeWithValue.addAssertion(valueProposal);
+        LlmPostProcessingResponse repairedMixed = new LlmPostProcessingResponse();
+        repairedMixed.addAssertion(exceptionProposal);
+        repairedMixed.addAssertion(secondValueProposal);
+        List<LlmPostProcessingParseResult.Diagnostic> mixedDiagnostics = new java.util.ArrayList<>();
+        LlmPostProcessingResponse mergedMixed = LlmTestPostProcessor.mergeAcceptedAndRepairedAssertions(
+                acceptedNoOutcomeWithValue, repairedMixed, 5, mixedDiagnostics);
+        assertEquals(2, mergedMixed.getAssertions().size());
+        assertEquals("a0", mergedMixed.getAssertions().get(0).getAssertionId());
+        assertEquals("a3", mergedMixed.getAssertions().get(1).getAssertionId());
+        assertEquals(LlmPostProcessingResponse.AssertionKind.TRUE,
+                mergedMixed.getAssertions().get(1).getKind());
+        assertEquals(1, mixedDiagnostics.size());
+    }
+
     private static OracleContext intendedRepairContext(PostProcessingOptions options) throws Exception {
         DefaultTestCase test = new DefaultTestCase();
         MethodStatement statement = new MethodStatement(

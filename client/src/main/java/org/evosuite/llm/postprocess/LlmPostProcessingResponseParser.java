@@ -28,8 +28,10 @@ import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import org.evosuite.Properties;
+import org.evosuite.TestGenerationContext;
 import org.evosuite.assertion.CanonicalAssertionRenderer;
 import org.evosuite.assertion.TemplateAssertionKind;
+import org.evosuite.testcase.execution.ExecutableSnippetEngine;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -53,8 +55,14 @@ public final class LlmPostProcessingResponseParser {
 
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final Pattern JAVA_TYPE_NAME = Pattern.compile(
+            "^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*$");
     private static final Set<String> ROOT_FIELDS = allowedFields("schemaVersion", "testName", "variableNames",
             "comments", "sectionBreaksAfter", "assertions", "assertionDecision", "noAssertionReason");
+    private static final Set<String> EXCEPTION_ROOT_FIELDS = allowedFields("schemaVersion", "testName",
+            "variableNames", "comments", "sectionBreaksAfter", "assertions", "assertionDecision",
+            "noAssertionReason", "expectedOutcome");
+    private static final Set<String> EXPECTED_OUTCOMES = allowedFields("NORMAL", "THROWS", "UNKNOWN");
     private static final Set<String> ASSERTION_DECISIONS = allowedFields("PROPOSED", "NO_SAFE_ORACLE");
     private static final Set<String> NO_ASSERTION_REASONS = allowedFields(
             "NO_STABLE_OBSERVATION", "NO_LEGAL_CALLABLE", "THROWING_TEST", "CANDIDATE_REDUNDANCY",
@@ -62,23 +70,47 @@ public final class LlmPostProcessingResponseParser {
     private static final Set<String> INTENDED_NO_ASSERTION_REASONS = allowedFields(
             "NO_STABLE_OBSERVATION", "NO_LEGAL_CALLABLE", "THROWING_TEST", "CANDIDATE_REDUNDANCY",
             "ONLY_SETUP_VALUES", "TRUNCATED_OBSERVATION", "MISSING_DOCUMENTATION", "OTHER");
+    private static final Set<String> INTENDED_EXCEPTION_NO_ASSERTION_REASONS = allowedFields(
+            "NO_STABLE_OBSERVATION", "NO_LEGAL_CALLABLE", "CANDIDATE_REDUNDANCY",
+            "ONLY_SETUP_VALUES", "TRUNCATED_OBSERVATION", "MISSING_DOCUMENTATION", "OTHER");
     private static final Set<String> ASSERTION_FIELDS = allowedFields("assertionId", "kind", "expected", "actual",
             "delta", "purpose", "intent", "container", "element", "target", "size", "map", "key",
             "candidateId", "value", "expression");
+    private static final Set<String> EXCEPTION_ASSERTION_FIELDS = allowedFields("assertionId", "kind", "expected",
+            "actual", "delta", "purpose", "intent", "container", "element", "target", "size", "map", "key",
+            "candidateId", "value", "expression", "statementId", "exceptionType", "expectedMessage");
+    private static final String[] VALUE_ONLY_FIELDS = {
+            "expected", "actual", "delta", "container", "element", "target", "size", "map", "key", "candidateId"
+    };
+    private static final String[] EXCEPTION_ONLY_FIELDS = {
+            "statementId", "exceptionType", "expectedMessage"
+    };
 
     private LlmPostProcessingResponseParser() {
         // Utility class.
     }
 
     static ParseContext context(Set<String> statementIds, Set<String> variableIds,
-                                   Set<CallableMethod> callableMethods,
-                                   Set<String> observedCandidateKeys,
-                                   Set<String> setupInputVariableIds,
-                                   Map<String, String> variableTypes,
-                                   Map<String, SelectableCandidate> selectableCandidates,
-                                   PostProcessingOptions options) {
-        return new ParseContext(statementIds, variableIds, callableMethods, observedCandidateKeys,
+                                Set<CallableMethod> callableMethods,
+                                Set<String> observedCandidateKeys,
+                                Set<String> setupInputVariableIds,
+                                Map<String, String> variableTypes,
+                                Map<String, SelectableCandidate> selectableCandidates,
+                                PostProcessingOptions options) {
+        return new ParseContext(statementIds, statementIds, variableIds, callableMethods, observedCandidateKeys,
                 setupInputVariableIds, variableTypes, selectableCandidates, options);
+    }
+
+    static ParseContext context(Set<String> statementIds, Set<String> callableStatementIds,
+                                Set<String> variableIds,
+                                Set<CallableMethod> callableMethods,
+                                Set<String> observedCandidateKeys,
+                                Set<String> setupInputVariableIds,
+                                Map<String, String> variableTypes,
+                                Map<String, SelectableCandidate> selectableCandidates,
+                                PostProcessingOptions options) {
+        return new ParseContext(statementIds, callableStatementIds, variableIds, callableMethods,
+                observedCandidateKeys, setupInputVariableIds, variableTypes, selectableCandidates, options);
     }
 
     /**
@@ -100,8 +132,11 @@ public final class LlmPostProcessingResponseParser {
         }
         JsonNode root = decoded.getRoot();
         ParserState state = new ParserState(context, new LlmPostProcessingResponse());
-        state.reportUnknownFields(root, "", ROOT_FIELDS);
+        Set<String> allowedRootFields = state.isExceptionOracleEnabled()
+                ? EXCEPTION_ROOT_FIELDS : ROOT_FIELDS;
+        state.reportUnknownFields(root, "", allowedRootFields);
         state.parseBasicEdits(root);
+        state.parseExpectedOutcome(root.get("expectedOutcome"));
         state.parseAssertions(root.get("assertions"));
         state.parseAssertionDecision(root.get("assertionDecision"), root.get("noAssertionReason"));
         return LlmPostProcessingParseResult.success(state.response, state.diagnostics,
@@ -153,6 +188,7 @@ public final class LlmPostProcessingResponseParser {
 
     public static final class ParseContext {
         private final Set<String> statementIds;
+        private final Set<String> callableStatementIds;
         private final Set<String> variableIds;
         private final Set<CallableMethod> callableMethods;
         private final Set<String> observedCandidateKeys;
@@ -161,7 +197,8 @@ public final class LlmPostProcessingResponseParser {
         private final Map<String, SelectableCandidate> selectableCandidates;
         private final PostProcessingOptions options;
 
-        private ParseContext(Set<String> statementIds, Set<String> variableIds,
+        private ParseContext(Set<String> statementIds, Set<String> callableStatementIds,
+                             Set<String> variableIds,
                              Set<CallableMethod> callableMethods,
                              Set<String> observedCandidateKeys,
                              Set<String> setupInputVariableIds,
@@ -169,6 +206,7 @@ public final class LlmPostProcessingResponseParser {
                              Map<String, SelectableCandidate> selectableCandidates,
                              PostProcessingOptions options) {
             this.statementIds = copy(statementIds);
+            this.callableStatementIds = copy(callableStatementIds);
             this.variableIds = copy(variableIds);
             this.callableMethods = copy(callableMethods);
             this.observedCandidateKeys = copy(observedCandidateKeys);
@@ -205,6 +243,10 @@ public final class LlmPostProcessingResponseParser {
 
         boolean hasStatementId(String id) {
             return statementIds.contains(id);
+        }
+
+        boolean hasCallableStatementId(String id) {
+            return callableStatementIds.contains(id);
         }
 
         boolean hasVariableId(String id) {
@@ -414,6 +456,8 @@ public final class LlmPostProcessingResponseParser {
                 = new LinkedHashMap<>();
         private int currentAssertionIndex = -1;
         private String currentAssertionId;
+        private boolean hasAcceptedExceptionAssertion;
+        private boolean hasAcceptedValueAssertion;
 
         private ParserState(ParseContext context, LlmPostProcessingResponse response) {
             this.context = context;
@@ -433,6 +477,19 @@ public final class LlmPostProcessingResponseParser {
             PostProcessingEditValidator.validate(root, context, response, diagnostics);
         }
 
+        private void parseExpectedOutcome(JsonNode outcomeNode) {
+            if (!isExceptionOracleEnabled() || outcomeNode == null || outcomeNode.isNull()) {
+                return;
+            }
+            String outcome = text(outcomeNode);
+            if (outcome == null || !EXPECTED_OUTCOMES.contains(outcome.trim())) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, "expectedOutcome",
+                        "expectedOutcome must be NORMAL, THROWS, or UNKNOWN");
+                return;
+            }
+            response.setExpectedOutcome(outcome.trim());
+        }
+
         private void parseAssertions(JsonNode node) {
             if (node == null || node.isNull()) {
                 return;
@@ -441,6 +498,8 @@ public final class LlmPostProcessingResponseParser {
                 diagnostic(DiagnosticCode.INVALID_FIELD, "assertions", "assertions must be an array");
                 return;
             }
+            Set<String> allowedAssertionFields = isExceptionOracleEnabled()
+                    ? EXCEPTION_ASSERTION_FIELDS : ASSERTION_FIELDS;
             Set<String> assertionIds = new LinkedHashSet<>();
             Set<String> assertionKeys = new LinkedHashSet<>();
             int accepted = 0;
@@ -458,7 +517,7 @@ public final class LlmPostProcessingResponseParser {
                     continue;
                 }
                 entry = normalizeAssertionEntry(entry);
-                reportUnknownFields(entry, path, ASSERTION_FIELDS);
+                reportUnknownFields(entry, path, allowedAssertionFields);
                 String assertionId = text(entry.get("assertionId"));
                 if (assertionId == null || assertionId.trim().isEmpty()) {
                     diagnostic(DiagnosticCode.INVALID_FIELD, path + ".assertionId",
@@ -516,6 +575,19 @@ public final class LlmPostProcessingResponseParser {
 
         private boolean parseSelectedCandidate(JsonNode entry, String path, String assertionId,
                                                SelectableCandidate candidate, String candidateId) {
+            if (!validateValueAssertionAllowedByOutcome(path)) {
+                return false;
+            }
+            String rawKind = text(entry.get("kind"));
+            if (rawKind != null && "EXPECT_EXCEPTION".equals(rawKind.trim())) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path + ".kind",
+                        "Selected candidates cannot use EXPECT_EXCEPTION");
+                return false;
+            }
+            if (isExceptionOracleEnabled()
+                    && !rejectForbiddenFields(entry, path, EXCEPTION_ONLY_FIELDS, candidate.kind.name())) {
+                return false;
+            }
             if (!hasCompatibleOperands(candidate.kind, candidate.expected, candidate.actual,
                     candidate.delta, path)
                     || !canRenderCanonicalAssertion(candidate.kind, candidate.expected,
@@ -530,13 +602,20 @@ public final class LlmPostProcessingResponseParser {
             response.addAssertion(new LlmPostProcessingResponse.AssertionProposal(
                     assertionId, candidate.kind, candidate.expected, candidate.actual,
                     candidate.delta, purpose, intent, candidateId));
+            hasAcceptedValueAssertion = true;
             return true;
         }
 
         private boolean parseSynthesizedAssertion(JsonNode entry, String path, String assertionId,
                                                   Set<String> assertionKeys) {
             LlmPostProcessingResponse.AssertionKind kind = parseKind(entry.get("kind"), path + ".kind");
-            if (kind == null || !hasValidOperandShape(kind, entry, path)) {
+            if (kind == null) {
+                return false;
+            }
+            if (PostProcessingAssertionKindRules.isExceptionKind(kind)) {
+                return parseExceptionAssertion(entry, path, assertionId);
+            }
+            if (!validateValueAssertionAllowedByOutcome(path) || !hasValidOperandShape(kind, entry, path)) {
                 return false;
             }
             ExpressionParseResult expectedResult = expression(
@@ -545,14 +624,15 @@ public final class LlmPostProcessingResponseParser {
                     PostProcessingAssertionKindRules.requiresExpected(kind));
             ExpressionParseResult actualResult = expression(
                     PostProcessingAssertionKindRules.actualNode(kind, entry),
-                    path + PostProcessingAssertionKindRules.actualPathSuffix(kind), true);
+                    path + PostProcessingAssertionKindRules.actualPathSuffix(kind),
+                    PostProcessingAssertionKindRules.requiresActual(kind));
             ExpressionParseResult deltaResult = expression(entry.get("delta"), path + ".delta", false);
             String expected = expectedResult.value;
             String actual = actualResult.value;
             String delta = deltaResult.value;
             if (!expectedResult.valid || !actualResult.valid || !deltaResult.valid
                     || (PostProcessingAssertionKindRules.requiresExpected(kind) && expected == null)
-                    || actual == null) {
+                    || (PostProcessingAssertionKindRules.requiresActual(kind) && actual == null)) {
                 return false;
             }
             ExprType originalExpectedType = resolveExpressionType(expected);
@@ -594,7 +674,266 @@ public final class LlmPostProcessingResponseParser {
             response.addAssertion(new LlmPostProcessingResponse.AssertionProposal(
                     assertionId, kind, expected, actual, delta, purpose, intent,
                     null));
+            hasAcceptedValueAssertion = true;
             return true;
+        }
+
+        private boolean parseExceptionAssertion(JsonNode entry, String path, String assertionId) {
+            if (!validateExceptionAssertionAllowedByOutcome(path)) {
+                return false;
+            }
+            boolean valid = hasValidOperandShape(LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION,
+                    entry, path);
+            String statementId = parseExceptionStatementId(entry.get("statementId"), path + ".statementId");
+            String exceptionType = parseExceptionType(entry.get("exceptionType"), path + ".exceptionType");
+            ExpressionParseResult expectedMessage = parseExpectedMessage(
+                    entry.get("expectedMessage"), path + ".expectedMessage");
+            String intent = parseAssertionIntent(entry.get("intent"), path + ".intent");
+            if (!valid || statementId == null || exceptionType == null
+                    || !expectedMessage.valid || intent == null) {
+                return false;
+            }
+            String purpose = parseAssertionPurpose(entry, path);
+            response.addAssertion(LlmPostProcessingResponse.AssertionProposal.expectException(
+                    assertionId, statementId, exceptionType, expectedMessage.value, purpose, intent));
+            hasAcceptedExceptionAssertion = true;
+            return true;
+        }
+
+        private boolean validateValueAssertionAllowedByOutcome(String path) {
+            if (!isExceptionOracleEnabled()) {
+                return true;
+            }
+            String expectedOutcome = response.getExpectedOutcome();
+            if ("THROWS".equals(expectedOutcome)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "Value assertions are not allowed when expectedOutcome is THROWS",
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return false;
+            }
+            if ("UNKNOWN".equals(expectedOutcome)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "Assertions are not allowed when expectedOutcome is UNKNOWN",
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return false;
+            }
+            if (hasAcceptedExceptionAssertion) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "Value assertions cannot be combined with EXPECT_EXCEPTION",
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return false;
+            }
+            return true;
+        }
+
+        private boolean validateExceptionAssertionAllowedByOutcome(String path) {
+            String expectedOutcome = response.getExpectedOutcome();
+            if ("NORMAL".equals(expectedOutcome)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "EXPECT_EXCEPTION is not allowed when expectedOutcome is NORMAL",
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return false;
+            }
+            if ("UNKNOWN".equals(expectedOutcome)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "Assertions are not allowed when expectedOutcome is UNKNOWN",
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return false;
+            }
+            if (hasAcceptedExceptionAssertion) {
+                diagnostic(DiagnosticCode.LIMIT_EXCEEDED, path,
+                        "At most one EXPECT_EXCEPTION assertion is allowed per test");
+                return false;
+            }
+            if (hasAcceptedValueAssertion) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "EXPECT_EXCEPTION cannot be combined with value assertions",
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return false;
+            }
+            return true;
+        }
+
+        private String parseExceptionStatementId(JsonNode node, String path) {
+            String statementId = text(node);
+            if (statementId == null || statementId.trim().isEmpty()) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "statementId must be a non-empty string");
+                return null;
+            }
+            statementId = statementId.trim();
+            if (!context.hasStatementId(statementId)) {
+                diagnostic(DiagnosticCode.UNKNOWN_ID, path, "Unknown statement ID: " + statementId);
+                return null;
+            }
+            if (!context.hasCallableStatementId(statementId)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "statementId must refer to a method or constructor call: " + statementId);
+                return null;
+            }
+            return statementId;
+        }
+
+        private String parseExceptionType(JsonNode node, String path) {
+            String rawName = text(node);
+            if (rawName == null || rawName.trim().isEmpty()) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType must be a non-empty Throwable class name");
+                return null;
+            }
+            rawName = rawName.trim();
+            if (!JAVA_TYPE_NAME.matcher(rawName).matches()) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType must be a valid Java Throwable class name");
+                return null;
+            }
+            if (ExecutableSnippetEngine.isForbiddenSourceFqn(rawName)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType references a forbidden internal JDK class: " + rawName,
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return null;
+            }
+            Class<?> resolved = resolveExceptionClass(rawName);
+            if (resolved == null) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType could not be resolved as a Throwable class on the test classpath: "
+                                + rawName);
+                return null;
+            }
+            String canonicalName = resolved.getCanonicalName();
+            if (canonicalName == null || resolved.isArray() || resolved.isPrimitive()) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType must be a named Throwable class: " + rawName);
+                return null;
+            }
+            if (ExecutableSnippetEngine.isForbiddenSourceFqn(resolved.getName())
+                    || ExecutableSnippetEngine.isForbiddenSourceFqn(canonicalName)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType references a forbidden internal JDK class: " + canonicalName,
+                        LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY);
+                return null;
+            }
+            if (!Throwable.class.isAssignableFrom(resolved)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType must be a java.lang.Throwable subtype: " + canonicalName);
+                return null;
+            }
+            if (!OracleTypeAccessibility.isAccessible(resolved, options().targetClass())) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path,
+                        "exceptionType is not accessible from the target test package: " + canonicalName);
+                return null;
+            }
+            return canonicalName;
+        }
+
+        private ExpressionParseResult parseExpectedMessage(JsonNode node, String path) {
+            if (node == null || node.isNull()) {
+                return ExpressionParseResult.missing();
+            }
+            if (!node.isTextual()) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path, "expectedMessage must be a string");
+                return ExpressionParseResult.invalid();
+            }
+            String message = node.asText();
+            if (message.trim().isEmpty()) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path, "expectedMessage must not be blank");
+                return ExpressionParseResult.invalid();
+            }
+            int maxLiteralChars = options().assertionPolicy().maxLiteralChars();
+            if (maxLiteralChars > 0 && message.length() > maxLiteralChars) {
+                diagnostic(DiagnosticCode.LIMIT_EXCEEDED, path,
+                        "expectedMessage exceeds maximum literal length");
+                return ExpressionParseResult.invalid();
+            }
+            return ExpressionParseResult.valid(message);
+        }
+
+        private Class<?> resolveExceptionClass(String rawName) {
+            String targetPackage = targetPackageName();
+            if (rawName.contains(".")) {
+                Class<?> direct = loadClassWithNestedFallback(rawName);
+                if (direct != null) {
+                    return direct;
+                }
+                if (!targetPackage.isEmpty()) {
+                    return loadClassWithNestedFallback(targetPackage + "." + rawName);
+                }
+                return null;
+            }
+            if (!targetPackage.isEmpty()) {
+                Class<?> inTargetPackage = loadClass(targetPackage + "." + rawName);
+                if (inTargetPackage != null) {
+                    return inTargetPackage;
+                }
+            }
+            Class<?> inJavaLang = loadClass("java.lang." + rawName);
+            if (inJavaLang != null) {
+                return inJavaLang;
+            }
+            return loadClass(rawName);
+        }
+
+        private Class<?> loadClassWithNestedFallback(String dottedName) {
+            Class<?> direct = loadClass(dottedName);
+            if (direct != null) {
+                return direct;
+            }
+            String candidate = dottedName;
+            int lastDot = candidate.lastIndexOf('.');
+            while (lastDot > 0) {
+                candidate = candidate.substring(0, lastDot) + '$' + candidate.substring(lastDot + 1);
+                Class<?> nested = loadClass(candidate);
+                if (nested != null) {
+                    return nested;
+                }
+                lastDot = candidate.lastIndexOf('.');
+            }
+            return null;
+        }
+
+        private Class<?> loadClass(String binaryName) {
+            ClassLoader sutLoader = null;
+            try {
+                sutLoader = TestGenerationContext.getInstance().getClassLoaderForSUT();
+            } catch (Throwable ignored) {
+                sutLoader = null;
+            }
+            Class<?> loaded = tryLoadClass(binaryName, sutLoader);
+            if (loaded != null) {
+                return loaded;
+            }
+            ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
+            if (contextLoader != sutLoader) {
+                loaded = tryLoadClass(binaryName, contextLoader);
+                if (loaded != null) {
+                    return loaded;
+                }
+            }
+            ClassLoader ownLoader = LlmPostProcessingResponseParser.class.getClassLoader();
+            if (ownLoader != sutLoader && ownLoader != contextLoader) {
+                return tryLoadClass(binaryName, ownLoader);
+            }
+            return null;
+        }
+
+        private Class<?> tryLoadClass(String binaryName, ClassLoader loader) {
+            if (loader == null) {
+                return null;
+            }
+            try {
+                return Class.forName(binaryName, false, loader);
+            } catch (ClassNotFoundException | LinkageError | SecurityException ignored) {
+                return null;
+            }
+        }
+
+        private String targetPackageName() {
+            String targetClass = options().targetClass();
+            if (targetClass == null || targetClass.isEmpty()) {
+                return "";
+            }
+            int lastDot = targetClass.lastIndexOf('.');
+            return lastDot < 0 ? "" : targetClass.substring(0, lastDot);
         }
 
         private String parseAssertionPurpose(JsonNode entry, String path) {
@@ -616,8 +955,9 @@ public final class LlmPostProcessingResponseParser {
                         "assertionDecision must be PROPOSED or NO_SAFE_ORACLE");
                 decision = null;
             }
-            Set<String> allowedNoAssertionReasons = isIntendedMode()
-                    ? INTENDED_NO_ASSERTION_REASONS : NO_ASSERTION_REASONS;
+            Set<String> allowedNoAssertionReasons = isExceptionOracleEnabled()
+                    ? INTENDED_EXCEPTION_NO_ASSERTION_REASONS
+                    : (isIntendedMode() ? INTENDED_NO_ASSERTION_REASONS : NO_ASSERTION_REASONS);
             if (reasonNode != null && !reasonNode.isNull()
                     && (reason == null || !allowedNoAssertionReasons.contains(reason.trim()))) {
                 diagnostic(DiagnosticCode.INVALID_FIELD, "noAssertionReason",
@@ -651,7 +991,8 @@ public final class LlmPostProcessingResponseParser {
 
         private JsonNode normalizeAssertionEntry(JsonNode original) {
             ObjectNode entry = ((ObjectNode) original).deepCopy();
-            String kind = text(entry.get("kind"));
+            String rawKind = text(entry.get("kind"));
+            String kind = rawKind == null ? null : rawKind.trim();
             if (!entry.has("actual") && entry.has("expression")) {
                 entry.set("actual", entry.get("expression"));
             }
@@ -675,7 +1016,8 @@ public final class LlmPostProcessingResponseParser {
                 JsonNode value = entry.get(field);
                 if (value != null && (value.isNumber() || value.isBoolean())) {
                     entry.put(field, value.asText());
-                } else if (value != null && value.isNull() && "expected".equals(field)) {
+                } else if (value != null && value.isNull() && "expected".equals(field)
+                        && !"EXPECT_EXCEPTION".equals(kind)) {
                     entry.put(field, "null");
                 }
             }
@@ -720,6 +1062,10 @@ public final class LlmPostProcessingResponseParser {
 
         private boolean isIntendedMode() {
             return options().oracleMode() == Properties.OracleMode.INTENDED;
+        }
+
+        private boolean isExceptionOracleEnabled() {
+            return options().exceptionOracleEnabled();
         }
 
         private String parseAssertionIntent(JsonNode node, String path) {
@@ -1067,16 +1413,40 @@ public final class LlmPostProcessingResponseParser {
 
         private boolean hasValidOperandShape(LlmPostProcessingResponse.AssertionKind kind, JsonNode entry,
                                              String path) {
+            if (PostProcessingAssertionKindRules.isExceptionKind(kind)) {
+                return rejectForbiddenFields(entry, path, VALUE_ONLY_FIELDS, kind.name());
+            }
             boolean valid = true;
             if (isForbidden(entry, "expected") && !PostProcessingAssertionKindRules.requiresExpected(kind)) {
                 diagnostic(DiagnosticCode.INVALID_FIELD, path + ".expected",
                         "expected is not allowed for assertion kind " + kind);
                 valid = false;
             }
+            if (isForbidden(entry, "actual") && !PostProcessingAssertionKindRules.requiresActual(kind)) {
+                diagnostic(DiagnosticCode.INVALID_FIELD, path + ".actual",
+                        "actual is not allowed for assertion kind " + kind);
+                valid = false;
+            }
             if (isForbidden(entry, "delta") && !PostProcessingAssertionKindRules.allowsDelta(kind)) {
                 diagnostic(DiagnosticCode.INVALID_FIELD, path + ".delta",
                         "delta is not allowed for assertion kind " + kind);
                 valid = false;
+            }
+            if (isExceptionOracleEnabled()
+                    && !rejectForbiddenFields(entry, path, EXCEPTION_ONLY_FIELDS, kind.name())) {
+                valid = false;
+            }
+            return valid;
+        }
+
+        private boolean rejectForbiddenFields(JsonNode entry, String path, String[] fieldNames, String kindName) {
+            boolean valid = true;
+            for (String field : fieldNames) {
+                if (isForbidden(entry, field)) {
+                    diagnostic(DiagnosticCode.INVALID_FIELD, path + "." + field,
+                            field + " is not allowed for assertion kind " + kindName);
+                    valid = false;
+                }
             }
             return valid;
         }
@@ -1088,7 +1458,15 @@ public final class LlmPostProcessingResponseParser {
                 return null;
             }
             try {
-                return LlmPostProcessingResponse.AssertionKind.valueOf(kind.trim());
+                LlmPostProcessingResponse.AssertionKind parsed =
+                        LlmPostProcessingResponse.AssertionKind.valueOf(kind.trim());
+                if (parsed == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION
+                        && !isExceptionOracleEnabled()) {
+                    diagnostic(DiagnosticCode.UNSUPPORTED_KIND, path,
+                            "EXPECT_EXCEPTION is only supported when exception oracles are enabled");
+                    return null;
+                }
+                return parsed;
             } catch (IllegalArgumentException e) {
                 diagnostic(DiagnosticCode.UNSUPPORTED_KIND, path, "Unsupported assertion kind: " + kind);
                 return null;

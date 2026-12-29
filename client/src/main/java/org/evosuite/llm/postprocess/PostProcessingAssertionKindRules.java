@@ -48,9 +48,18 @@ final class PostProcessingAssertionKindRules {
             case NULL:
             case NOT_NULL:
             case IS_EMPTY:
+            case EXPECT_EXCEPTION:
             default:
                 return false;
         }
+    }
+
+    static boolean requiresActual(LlmPostProcessingResponse.AssertionKind kind) {
+        return kind != LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION;
+    }
+
+    static boolean isExceptionKind(LlmPostProcessingResponse.AssertionKind kind) {
+        return kind == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION;
     }
 
     static boolean allowsDelta(LlmPostProcessingResponse.AssertionKind kind) {

@@ -682,6 +682,11 @@ final class LlmTestPostProcessor {
         if (acceptedResponse.getAssertions().size() >= options.assertionPolicy().maxAssertions()) {
             return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
         }
+        if (options.exceptionOracleEnabled()
+                && ("UNKNOWN".equals(acceptedResponse.getExpectedOutcome())
+                || hasExceptionAssertion(acceptedResponse))) {
+            return AssertionRepairResult.noCall(acceptedResponse, acceptedCutExecutionOutcomes);
+        }
 
         List<LlmAssertionRepairer.RejectedAssertion> rejected =
                 LlmAssertionRepairer.collectRepairableRejectedAssertions(
@@ -730,7 +735,8 @@ final class LlmTestPostProcessor {
             repairDiagnostics.addAll(repairParseResult.getDiagnostics());
             repairDiagnostics.addAll(validationResult.getDiagnostics());
             LlmPostProcessingResponse mergedResponse = mergeAcceptedAndRepairedAssertions(acceptedResponse,
-                    validationResult.getResponse(), options.assertionPolicy().maxAssertions());
+                    validationResult.getResponse(), options.assertionPolicy().maxAssertions(),
+                    repairDiagnostics);
             Map<String, String> mergedOutcomes = mergeCutExecutionOutcomes(
                     mergedResponse, acceptedCutExecutionOutcomes, validationResult.getCutExecutionOutcomes());
             int repairedAccepted = Math.max(0,
@@ -772,31 +778,110 @@ final class LlmTestPostProcessor {
         return Collections.unmodifiableMap(merged);
     }
 
-    private static LlmPostProcessingResponse mergeAcceptedAndRepairedAssertions(
+    private static boolean hasExceptionAssertion(LlmPostProcessingResponse response) {
+        if (response == null) {
+            return false;
+        }
+        for (AssertionProposal proposal : response.getAssertions()) {
+            if (proposal != null
+                    && proposal.getKind() == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static LlmPostProcessingResponse mergeAcceptedAndRepairedAssertions(
             LlmPostProcessingResponse acceptedResponse,
             LlmPostProcessingResponse repairedResponse,
-            int maxAssertions) {
+            int maxAssertions,
+            List<LlmPostProcessingParseResult.Diagnostic> repairDiagnostics) {
         LlmPostProcessingResponse merged = acceptedResponse.withoutAssertions();
         Set<String> seenIds = new HashSet<>();
         int accepted = 0;
+        boolean hasException = false;
+        boolean hasValue = false;
         for (AssertionProposal proposal : acceptedResponse.getAssertions()) {
             if (accepted >= maxAssertions) {
                 return merged;
             }
             merged.addAssertion(proposal);
             seenIds.add(proposal.getAssertionId());
+            if (proposal.getKind() == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION) {
+                hasException = true;
+            } else {
+                hasValue = true;
+            }
             accepted++;
         }
+        String expectedOutcome = acceptedResponse.getExpectedOutcome();
         for (AssertionProposal proposal : repairedResponse.getAssertions()) {
             if (accepted >= maxAssertions) {
                 break;
             }
-            if (seenIds.add(proposal.getAssertionId())) {
-                merged.addAssertion(proposal);
-                accepted++;
+            if (seenIds.contains(proposal.getAssertionId())) {
+                continue;
             }
+            boolean isException =
+                    proposal.getKind() == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION;
+            String rejectionMessage = repairMergeConflictMessage(
+                    expectedOutcome, hasException, hasValue, isException);
+            if (rejectionMessage != null) {
+                if (repairDiagnostics != null) {
+                    LlmPostProcessingParseResult.DiagnosticCode code = isException && hasException
+                            ? LlmPostProcessingParseResult.DiagnosticCode.LIMIT_EXCEEDED
+                            : LlmPostProcessingParseResult.DiagnosticCode.INVALID_FIELD;
+                    LlmPostProcessingParseResult.DiagnosticReason reason = isException && hasException
+                            ? LlmPostProcessingParseResult.DiagnosticReason.LIMIT
+                            : LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY;
+                    repairDiagnostics.add(LlmPostProcessingParseResult.Diagnostic.withReason(
+                            code,
+                            "assertions[" + proposal.getAssertionId() + "]",
+                            rejectionMessage,
+                            reason,
+                            -1,
+                            proposal.getAssertionId()));
+                }
+                continue;
+            }
+            seenIds.add(proposal.getAssertionId());
+            merged.addAssertion(proposal);
+            if (isException) {
+                hasException = true;
+            } else {
+                hasValue = true;
+            }
+            accepted++;
         }
         return merged;
+    }
+
+    private static String repairMergeConflictMessage(String expectedOutcome,
+                                                     boolean hasException,
+                                                     boolean hasValue,
+                                                     boolean isException) {
+        if ("UNKNOWN".equals(expectedOutcome)) {
+            return "Assertions are not allowed when expectedOutcome is UNKNOWN";
+        }
+        if (isException) {
+            if ("NORMAL".equals(expectedOutcome)) {
+                return "EXPECT_EXCEPTION is not allowed when expectedOutcome is NORMAL";
+            }
+            if (hasException) {
+                return "At most one EXPECT_EXCEPTION assertion is allowed per test";
+            }
+            if (hasValue) {
+                return "EXPECT_EXCEPTION cannot be combined with value assertions";
+            }
+            return null;
+        }
+        if ("THROWS".equals(expectedOutcome)) {
+            return "Value assertions are not allowed when expectedOutcome is THROWS";
+        }
+        if (hasException) {
+            return "Value assertions cannot be combined with EXPECT_EXCEPTION";
+        }
+        return null;
     }
 
     LlmPostProcessor.FallbackCounters runAssertionFallback(TestCase test, boolean assertionEligible,

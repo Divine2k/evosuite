@@ -21,11 +21,17 @@ package org.evosuite.llm.postprocess;
 
 import org.evosuite.testcase.DefaultTestCase;
 import org.evosuite.testcase.TestCase;
+import org.evosuite.testcase.statements.ConstructorStatement;
+import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.StringPrimitiveStatement;
 import org.evosuite.testcase.statements.UninterpretedStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
 import org.evosuite.testcase.variable.VariableReference;
+import org.evosuite.utils.generic.GenericConstructor;
+import org.evosuite.utils.generic.GenericMethod;
 import org.junit.jupiter.api.Test;
+
+import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -94,5 +100,29 @@ class LlmPostProcessingReferencesTest {
         assertFalse(parsed.getResponse().getVariableNames().containsKey("v1"));
         assertTrue(parsed.getResponse().getComments().isEmpty());
         assertEquals(2, parsed.getDiagnostics().size());
+    }
+
+    @Test
+    void from_tracksOnlyMethodAndConstructorStatementsAsCallable() throws Exception {
+        DefaultTestCase test = new DefaultTestCase();
+        test.addStatement(new IntPrimitiveStatement(test, 7));
+        VariableReference sb = test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(StringBuilder.class.getConstructor(), StringBuilder.class),
+                Collections.<VariableReference>emptyList()));
+        test.addStatement(new MethodStatement(
+                test,
+                new GenericMethod(StringBuilder.class.getMethod("length"), StringBuilder.class),
+                sb,
+                Collections.<VariableReference>emptyList()));
+        test.addStatement(new UninterpretedStatement(test, void.class, "System.gc();"));
+
+        LlmPostProcessingReferences references = LlmPostProcessingReferences.from(test);
+
+        assertFalse(references.hasCallableStatementId("s0"));
+        assertTrue(references.hasCallableStatementId("s1"));
+        assertTrue(references.hasCallableStatementId("s2"));
+        assertFalse(references.hasCallableStatementId("s3"));
+        assertEquals(2, references.getCallableStatementIds().size());
     }
 }

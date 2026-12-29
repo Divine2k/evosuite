@@ -21,6 +21,7 @@ package org.evosuite.llm.postprocess;
 
 import org.evosuite.Properties;
 import org.evosuite.llm.postprocess.LlmPostProcessingParseResult.DiagnosticCode;
+import org.evosuite.testcase.execution.ExecutableSnippetEngine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,6 +49,9 @@ class LlmPostProcessingResponseParserTest {
     private String originalImmutableTypes;
     private String originalPureStaticAllowlist;
     private Properties.OracleMode originalOracleMode;
+    private boolean originalExceptionOracleEnabled;
+    private String originalTargetClass;
+    private String originalClassPrefix;
 
     @BeforeEach
     void saveProperties() {
@@ -64,6 +68,9 @@ class LlmPostProcessingResponseParserTest {
         originalImmutableTypes = Properties.LLM_POSTPROCESSING_IMMUTABLE_TYPES;
         originalPureStaticAllowlist = Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST;
         originalOracleMode = Properties.ORACLE_MODE;
+        originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
+        originalTargetClass = Properties.TARGET_CLASS;
+        originalClassPrefix = Properties.CLASS_PREFIX;
         Properties.LLM_POSTPROCESSING_MAX_ASSERTIONS_PER_TEST = 5;
         Properties.LLM_POSTPROCESSING_MAX_COMMENTS_PER_TEST = 3;
         Properties.LLM_POSTPROCESSING_MAX_COMMENT_CHARS = 160;
@@ -77,6 +84,7 @@ class LlmPostProcessingResponseParserTest {
         Properties.LLM_POSTPROCESSING_IMMUTABLE_TYPES = "";
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = "";
         Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
     }
 
     @AfterEach
@@ -94,6 +102,9 @@ class LlmPostProcessingResponseParserTest {
         Properties.LLM_POSTPROCESSING_IMMUTABLE_TYPES = originalImmutableTypes;
         Properties.LLM_POSTPROCESSING_PURE_STATIC_ALLOWLIST = originalPureStaticAllowlist;
         Properties.ORACLE_MODE = originalOracleMode;
+        Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
+        Properties.TARGET_CLASS = originalTargetClass;
+        Properties.CLASS_PREFIX = originalClassPrefix;
     }
 
     @Test
@@ -1390,6 +1401,488 @@ class LlmPostProcessingResponseParserTest {
         assertEquals("MISSING_DOCUMENTATION", result.getResponse().getNoAssertionReason());
     }
 
+    @Test
+    void parse_exceptionOracleAcceptsValidExpectExceptionWithFullAndSimpleTypeNames() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.TARGET_CLASS = LlmPostProcessingResponseParserTest.class.getName();
+
+        String fullJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertionDecision\":\"PROPOSED\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"java.lang.IllegalArgumentException\","
+                + "\"expectedMessage\":\"must be positive\","
+                + "\"intent\":\"INTENDED\","
+                + "\"purpose\":\"Negative input is rejected.\""
+                + "}]}";
+
+        LlmPostProcessingParseResult fullResult =
+                LlmPostProcessingResponseParser.parse(fullJson, exceptionContext());
+
+        assertFalse(fullResult.isInfrastructureFailure());
+        assertTrue(fullResult.getDiagnostics().isEmpty());
+        assertEquals("THROWS", fullResult.getResponse().getExpectedOutcome());
+        assertEquals("PROPOSED", fullResult.getResponse().getAssertionDecision());
+        assertEquals(1, fullResult.getResponse().getAssertions().size());
+        LlmPostProcessingResponse.AssertionProposal proposal = fullResult.getResponse().getAssertions().get(0);
+        assertEquals(LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION, proposal.getKind());
+        assertEquals("s1", proposal.getStatementId());
+        assertEquals("java.lang.IllegalArgumentException", proposal.getExceptionType());
+        assertEquals("must be positive", proposal.getExpectedMessage());
+        assertEquals("INTENDED", proposal.getIntent());
+        assertNull(proposal.getExpected());
+        assertNull(proposal.getActual());
+        assertNull(proposal.getDelta());
+
+        LlmPostProcessingResponse copied = fullResult.getResponse().copy();
+        assertEquals("THROWS", copied.getExpectedOutcome());
+        assertEquals("s1", copied.getAssertions().get(0).getStatementId());
+        assertEquals("java.lang.IllegalArgumentException", copied.getAssertions().get(0).getExceptionType());
+        assertEquals("must be positive", copied.getAssertions().get(0).getExpectedMessage());
+        Map<String, Object> asJson = LlmPostProcessingResponse.AssertionProposal.toJson(proposal);
+        assertEquals("s1", asJson.get("statementId"));
+        assertEquals("java.lang.IllegalArgumentException", asJson.get("exceptionType"));
+        assertEquals("must be positive", asJson.get("expectedMessage"));
+        assertFalse(asJson.containsKey("actual"));
+
+        String simpleJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertionDecision\":\"PROPOSED\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\" EXPECT_EXCEPTION \","
+                + "\"statementId\":\"s2\","
+                + "\"exceptionType\":\"IllegalStateException\","
+                + "\"expected\":null,"
+                + "\"actual\":null,"
+                + "\"delta\":null"
+                + "}]}";
+
+        LlmPostProcessingParseResult simpleResult =
+                LlmPostProcessingResponseParser.parse(simpleJson, exceptionContext());
+
+        assertTrue(simpleResult.getDiagnostics().isEmpty());
+        assertEquals(1, simpleResult.getResponse().getAssertions().size());
+        assertEquals("java.lang.IllegalStateException",
+                simpleResult.getResponse().getAssertions().get(0).getExceptionType());
+        assertNull(simpleResult.getResponse().getAssertions().get(0).getExpectedMessage());
+        assertEquals("INTENDED", simpleResult.getResponse().getAssertions().get(0).getIntent());
+    }
+
+    @Test
+    void parse_exceptionOracleResolvesTargetPackageAndNestedExceptions() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.TARGET_CLASS = LlmPostProcessingResponseParserTest.class.getName();
+        Properties.CLASS_PREFIX = LlmPostProcessingResponseParserTest.class.getPackage().getName();
+
+        String nestedJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertionDecision\":\"PROPOSED\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"LlmPostProcessingResponseParserTest.PackageVisibleException\""
+                + "}]}";
+
+        LlmPostProcessingParseResult nestedResult =
+                LlmPostProcessingResponseParser.parse(nestedJson, exceptionContext());
+
+        assertTrue(nestedResult.getDiagnostics().isEmpty());
+        assertEquals(1, nestedResult.getResponse().getAssertions().size());
+        assertEquals(PackageVisibleException.class.getCanonicalName(),
+                nestedResult.getResponse().getAssertions().get(0).getExceptionType());
+
+        String simplePackageJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertionDecision\":\"PROPOSED\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"ParserFixturePackageException\""
+                + "}]}";
+
+        LlmPostProcessingParseResult simplePackageResult =
+                LlmPostProcessingResponseParser.parse(simplePackageJson, exceptionContext());
+
+        assertTrue(simplePackageResult.getDiagnostics().isEmpty());
+        assertEquals(ParserFixturePackageException.class.getCanonicalName(),
+                simplePackageResult.getResponse().getAssertions().get(0).getExceptionType());
+    }
+
+    @Test
+    void parse_disabledModesRejectExpectExceptionAndExpectedOutcome() {
+        String json = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"java.lang.IllegalArgumentException\","
+                + "\"expectedMessage\":\"bad\""
+                + "}]}";
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        LlmPostProcessingParseResult regressionResult =
+                LlmPostProcessingResponseParser.parse(json, exceptionContext());
+        assertTrue(regressionResult.getResponse().getAssertions().isEmpty());
+        assertNull(regressionResult.getResponse().getExpectedOutcome());
+        assertEquals(1, count(regressionResult, DiagnosticCode.UNSUPPORTED_KIND));
+        assertTrue(count(regressionResult, DiagnosticCode.INVALID_FIELD) >= 4);
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        LlmPostProcessingParseResult valueOnlyIntendedResult =
+                LlmPostProcessingResponseParser.parse(json, exceptionContext());
+        assertTrue(valueOnlyIntendedResult.getResponse().getAssertions().isEmpty());
+        assertNull(valueOnlyIntendedResult.getResponse().getExpectedOutcome());
+        assertEquals(1, count(valueOnlyIntendedResult, DiagnosticCode.UNSUPPORTED_KIND));
+        assertTrue(count(valueOnlyIntendedResult, DiagnosticCode.INVALID_FIELD) >= 4);
+    }
+
+    @Test
+    void parse_exceptionOracleValidatesStatementIdMustBeKnownCallableStatement() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        String unknownStmtJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s99\","
+                + "\"exceptionType\":\"java.lang.IllegalArgumentException\""
+                + "}]}";
+        LlmPostProcessingParseResult unknownResult =
+                LlmPostProcessingResponseParser.parse(unknownStmtJson, exceptionContext());
+        assertTrue(unknownResult.getResponse().getAssertions().isEmpty());
+        assertEquals(1, count(unknownResult, DiagnosticCode.UNKNOWN_ID));
+
+        String nonCallableStmtJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s0\","
+                + "\"exceptionType\":\"java.lang.IllegalArgumentException\""
+                + "}]}";
+        LlmPostProcessingParseResult nonCallableResult =
+                LlmPostProcessingResponseParser.parse(nonCallableStmtJson, exceptionContext());
+        assertTrue(nonCallableResult.getResponse().getAssertions().isEmpty());
+        assertEquals(1, count(nonCallableResult, DiagnosticCode.INVALID_FIELD));
+        assertTrue(nonCallableResult.getDiagnostics().get(0).getMessage().contains("method or constructor call"));
+    }
+
+    @Test
+    void parse_exceptionOracleRejectsInvalidNonThrowableInaccessibleAndForbiddenTypes() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.TARGET_CLASS = LlmPostProcessingResponseParserTest.class.getName();
+        Properties.CLASS_PREFIX = LlmPostProcessingResponseParserTest.class.getPackage().getName();
+
+        String[] rejectedTypes = {
+                "",
+                "assertThrows(IllegalArgumentException.class)",
+                "IllegalArgumentException[]",
+                "com.example.DoesNotExistException",
+                "java.lang.String",
+                PrivateNestedException.class.getName()
+        };
+        for (String badType : rejectedTypes) {
+            String json = "{"
+                    + "\"schemaVersion\":2,"
+                    + "\"expectedOutcome\":\"THROWS\","
+                    + "\"assertions\":[{"
+                    + "\"assertionId\":\"a0\","
+                    + "\"kind\":\"EXPECT_EXCEPTION\","
+                    + "\"statementId\":\"s1\","
+                    + "\"exceptionType\":\"" + badType + "\""
+                    + "}]}";
+            LlmPostProcessingParseResult result =
+                    LlmPostProcessingResponseParser.parse(json, exceptionContext());
+            assertTrue(result.getResponse().getAssertions().isEmpty(),
+                    "Expected rejection for exceptionType=" + badType);
+            assertEquals(1, count(result, DiagnosticCode.INVALID_FIELD),
+                    "Expected INVALID_FIELD for exceptionType=" + badType);
+        }
+
+        String forbiddenJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"sun.misc.CEFormatException\""
+                + "}]}";
+        LlmPostProcessingParseResult forbiddenResult =
+                LlmPostProcessingResponseParser.parse(forbiddenJson, exceptionContext());
+        assertTrue(forbiddenResult.getResponse().getAssertions().isEmpty());
+        assertEquals(1, count(forbiddenResult, DiagnosticCode.INVALID_FIELD));
+        assertEquals(LlmPostProcessingParseResult.DiagnosticReason.SAFETY_POLICY,
+                forbiddenResult.getDiagnostics().get(0).getReason());
+        assertEquals(LlmPostProcessingParseResult.Repairability.NON_REPAIRABLE,
+                forbiddenResult.getDiagnostics().get(0).getRepairability());
+
+        assertTrue(ExecutableSnippetEngine.isForbiddenSourceFqn("sun.misc.CEFormatException"));
+        assertTrue(ExecutableSnippetEngine.isForbiddenSourceFqn("catch (jdk.internal.Foo e)"));
+        assertFalse(ExecutableSnippetEngine.isForbiddenSourceFqn("com.example.sun.MyException"));
+        assertFalse(ExecutableSnippetEngine.isForbiddenSourceFqn("com.example.jdk.internal.MyException"));
+    }
+
+    @Test
+    void parse_exceptionOracleValidatesExpectedMessageAndDisallowedFields() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.LLM_POSTPROCESSING_MAX_LITERAL_CHARS = 10;
+
+        String blankMessageJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\","
+                + "\"expectedMessage\":\"   \""
+                + "}]}";
+        LlmPostProcessingParseResult blankResult =
+                LlmPostProcessingResponseParser.parse(blankMessageJson, exceptionContext());
+        assertTrue(blankResult.getResponse().getAssertions().isEmpty());
+        assertEquals(1, count(blankResult, DiagnosticCode.INVALID_FIELD));
+
+        String longMessageJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\","
+                + "\"expectedMessage\":\"this message is too long\""
+                + "}]}";
+        LlmPostProcessingParseResult longResult =
+                LlmPostProcessingResponseParser.parse(longMessageJson, exceptionContext());
+        assertTrue(longResult.getResponse().getAssertions().isEmpty());
+        assertEquals(1, count(longResult, DiagnosticCode.LIMIT_EXCEEDED));
+
+        Properties.LLM_POSTPROCESSING_MAX_LITERAL_CHARS = 0;
+        LlmPostProcessingParseResult unlimitedResult =
+                LlmPostProcessingResponseParser.parse(longMessageJson, exceptionContext());
+        assertTrue(unlimitedResult.getDiagnostics().isEmpty());
+        assertEquals(1, unlimitedResult.getResponse().getAssertions().size());
+        assertEquals("this message is too long",
+                unlimitedResult.getResponse().getAssertions().get(0).getExpectedMessage());
+        Properties.LLM_POSTPROCESSING_MAX_LITERAL_CHARS = 10;
+
+        String valueFieldsOnExceptionJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\","
+                + "\"expected\":\"1\","
+                + "\"actual\":\"v0\","
+                + "\"delta\":\"0.1\""
+                + "}]}";
+        LlmPostProcessingParseResult valueFieldsResult =
+                LlmPostProcessingResponseParser.parse(valueFieldsOnExceptionJson, exceptionContext());
+        assertTrue(valueFieldsResult.getResponse().getAssertions().isEmpty());
+        assertEquals(3, count(valueFieldsResult, DiagnosticCode.INVALID_FIELD));
+
+        String exceptionFieldsOnValueJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"NORMAL\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EQUALS\","
+                + "\"expected\":\"90\","
+                + "\"actual\":\"v0.getBalance()\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\""
+                + "}]}";
+        LlmPostProcessingParseResult exceptionFieldsResult =
+                LlmPostProcessingResponseParser.parse(exceptionFieldsOnValueJson, exceptionContext());
+        assertTrue(exceptionFieldsResult.getResponse().getAssertions().isEmpty());
+        assertEquals(2, count(exceptionFieldsResult, DiagnosticCode.INVALID_FIELD));
+    }
+
+    @Test
+    void parse_exceptionOracleChecksExpectedOutcomeConsistencyMultiplicityAndNoAssertionReasons() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        String normalWithExceptionJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"NORMAL\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\""
+                + "}]}";
+        LlmPostProcessingParseResult normalWithException =
+                LlmPostProcessingResponseParser.parse(normalWithExceptionJson, exceptionContext());
+        assertTrue(normalWithException.getResponse().getAssertions().isEmpty());
+        assertEquals("NORMAL", normalWithException.getResponse().getExpectedOutcome());
+        assertEquals(1, count(normalWithException, DiagnosticCode.INVALID_FIELD));
+        assertEquals(LlmPostProcessingParseResult.Repairability.NON_REPAIRABLE,
+                normalWithException.getDiagnostics().get(0).getRepairability());
+
+        String throwsWithValueJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EQUALS\","
+                + "\"expected\":\"90\","
+                + "\"actual\":\"v0.getBalance()\""
+                + "}]}";
+        LlmPostProcessingParseResult throwsWithValue =
+                LlmPostProcessingResponseParser.parse(throwsWithValueJson, exceptionContext());
+        assertTrue(throwsWithValue.getResponse().getAssertions().isEmpty());
+        assertEquals("THROWS", throwsWithValue.getResponse().getExpectedOutcome());
+        assertEquals(1, count(throwsWithValue, DiagnosticCode.INVALID_FIELD));
+        assertEquals(LlmPostProcessingParseResult.Repairability.NON_REPAIRABLE,
+                throwsWithValue.getDiagnostics().get(0).getRepairability());
+
+        String unknownWithAssertionJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"UNKNOWN\","
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"NOT_NULL\","
+                + "\"actual\":\"v0\""
+                + "}]}";
+        LlmPostProcessingParseResult unknownWithAssertion =
+                LlmPostProcessingResponseParser.parse(unknownWithAssertionJson, exceptionContext());
+        assertTrue(unknownWithAssertion.getResponse().getAssertions().isEmpty());
+        assertEquals("UNKNOWN", unknownWithAssertion.getResponse().getExpectedOutcome());
+        assertEquals(1, count(unknownWithAssertion, DiagnosticCode.INVALID_FIELD));
+        assertEquals(LlmPostProcessingParseResult.Repairability.NON_REPAIRABLE,
+                unknownWithAssertion.getDiagnostics().get(0).getRepairability());
+
+        String multipleExceptionsJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\"},"
+                + "{\"assertionId\":\"a1\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s2\","
+                + "\"exceptionType\":\"IllegalStateException\"}"
+                + "]}";
+        LlmPostProcessingParseResult multipleExceptions =
+                LlmPostProcessingResponseParser.parse(multipleExceptionsJson, exceptionContext());
+        assertEquals(1, multipleExceptions.getResponse().getAssertions().size());
+        assertEquals("a0", multipleExceptions.getResponse().getAssertions().get(0).getAssertionId());
+        assertEquals(1, count(multipleExceptions, DiagnosticCode.LIMIT_EXCEEDED));
+        assertEquals(LlmPostProcessingParseResult.Repairability.NON_REPAIRABLE,
+                multipleExceptions.getDiagnostics().get(0).getRepairability());
+
+        String mixedWithoutOutcomeJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"assertions\":["
+                + "{\"assertionId\":\"a0\",\"kind\":\"NOT_NULL\",\"actual\":\"v0\"},"
+                + "{\"assertionId\":\"a1\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\"}"
+                + "]}";
+        LlmPostProcessingParseResult mixedWithoutOutcome =
+                LlmPostProcessingResponseParser.parse(mixedWithoutOutcomeJson, exceptionContext());
+        assertEquals(1, mixedWithoutOutcome.getResponse().getAssertions().size());
+        assertEquals("a0", mixedWithoutOutcome.getResponse().getAssertions().get(0).getAssertionId());
+        assertEquals(1, count(mixedWithoutOutcome, DiagnosticCode.INVALID_FIELD));
+        assertEquals(LlmPostProcessingParseResult.Repairability.NON_REPAIRABLE,
+                mixedWithoutOutcome.getDiagnostics().get(0).getRepairability());
+
+        String knownOutcomeNoSafeOracleJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertionDecision\":\"NO_SAFE_ORACLE\","
+                + "\"noAssertionReason\":\"MISSING_DOCUMENTATION\","
+                + "\"assertions\":[]}";
+        LlmPostProcessingParseResult knownOutcomeNoSafeOracle =
+                LlmPostProcessingResponseParser.parse(knownOutcomeNoSafeOracleJson, exceptionContext());
+        assertTrue(knownOutcomeNoSafeOracle.getDiagnostics().isEmpty());
+        assertEquals("THROWS", knownOutcomeNoSafeOracle.getResponse().getExpectedOutcome());
+        assertEquals("NO_SAFE_ORACLE", knownOutcomeNoSafeOracle.getResponse().getAssertionDecision());
+        assertEquals("MISSING_DOCUMENTATION", knownOutcomeNoSafeOracle.getResponse().getNoAssertionReason());
+
+        String throwingTestReasonJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertionDecision\":\"NO_SAFE_ORACLE\","
+                + "\"noAssertionReason\":\"THROWING_TEST\","
+                + "\"assertions\":[]}";
+        LlmPostProcessingParseResult throwingTestReason =
+                LlmPostProcessingResponseParser.parse(throwingTestReasonJson, exceptionContext());
+        assertEquals(1, count(throwingTestReason, DiagnosticCode.INVALID_FIELD));
+        assertNull(throwingTestReason.getResponse().getNoAssertionReason());
+
+        String invalidOutcomeJson = "{\"schemaVersion\":2,\"expectedOutcome\":\"MAYBE\",\"assertions\":[]}";
+        LlmPostProcessingParseResult invalidOutcome =
+                LlmPostProcessingResponseParser.parse(invalidOutcomeJson, exceptionContext());
+        assertEquals(1, count(invalidOutcome, DiagnosticCode.INVALID_FIELD));
+        assertNull(invalidOutcome.getResponse().getExpectedOutcome());
+    }
+
+    @Test
+    void parse_exceptionOracleAllowsRepairShapeWithoutExpectedOutcome() {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        String repairJson = "{"
+                + "\"schemaVersion\":2,"
+                + "\"assertions\":[{"
+                + "\"assertionId\":\"a0\","
+                + "\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\","
+                + "\"exceptionType\":\"IllegalArgumentException\""
+                + "}]}";
+
+        LlmPostProcessingParseResult result =
+                LlmPostProcessingResponseParser.parse(repairJson, exceptionContext());
+
+        assertFalse(result.isInfrastructureFailure());
+        assertTrue(result.getDiagnostics().isEmpty());
+        assertNull(result.getResponse().getExpectedOutcome());
+        assertEquals(1, result.getResponse().getAssertions().size());
+        assertEquals("java.lang.IllegalArgumentException",
+                result.getResponse().getAssertions().get(0).getExceptionType());
+    }
+
+    private static LlmPostProcessingResponseParser.ParseContext exceptionContext() {
+        HashSet<LlmPostProcessingResponseParser.CallableMethod> callableMethods = new HashSet<>(
+                Arrays.asList(
+                        new LlmPostProcessingResponseParser.CallableMethod("v0", "getBalance", 0)));
+        return PostProcessingTestContexts.contextWithCallableStatements(
+                new HashSet<>(Arrays.asList("s0", "s1", "s2")),
+                new HashSet<>(Arrays.asList("s1", "s2")),
+                new HashSet<>(Arrays.asList("v0", "v1")),
+                callableMethods);
+    }
+
+    static class PackageVisibleException extends Exception {
+    }
+
+    private static class PrivateNestedException extends Exception {
+    }
+
     private static LlmPostProcessingResponseParser.ParseContext context() {
         HashSet<LlmPostProcessingResponseParser.CallableMethod> callableMethods = new HashSet<>(
                 Arrays.asList(
@@ -1473,4 +1966,7 @@ class LlmPostProcessingResponseParserTest {
         }
         return count;
     }
+}
+
+class ParserFixturePackageException extends Exception {
 }

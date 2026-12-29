@@ -173,6 +173,10 @@ public final class LlmPostProcessingEditApplier {
     static TemplateCodeAssertion toTemplateAssertionForValidation(
             LlmPostProcessingResponse.AssertionProposal proposal,
             LlmPostProcessingReferences references) {
+        if (proposal == null || proposal.getKind() == null
+                || proposal.getKind() == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION) {
+            return null;
+        }
         Map<String, Integer> bindings = new LinkedHashMap<>();
         if (!bindExpression(proposal.getExpected(), references, bindings)) {
             return null;

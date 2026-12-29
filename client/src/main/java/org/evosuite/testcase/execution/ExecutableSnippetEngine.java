@@ -112,7 +112,7 @@ public final class ExecutableSnippetEngine {
      * code, so a blanket {@code com.sun.*} filter would drop valid references.
      */
     private static final Pattern FORBIDDEN_FQN_IN_SOURCE_PATTERN =
-            Pattern.compile("\\b(?:sun\\.|jdk\\.internal\\.|jdk\\.javadoc\\.internal\\."
+            Pattern.compile("(?<![A-Za-z0-9_$.])(?:sun\\.|jdk\\.internal\\.|jdk\\.javadoc\\.internal\\."
                     + "|com\\.sun\\.proxy\\.)[A-Za-z0-9_$.]+");
     /**
      * Blocks direct security-manager mutation in LLM fallback snippets.
@@ -434,8 +434,12 @@ public final class ExecutableSnippetEngine {
     /**
      * Evaluates an assertion snippet with separate compilation and evaluation timeouts.
      */
-    public boolean containsForbiddenSourceFqn(String source) {
+    public static boolean isForbiddenSourceFqn(String source) {
         return source != null && FORBIDDEN_FQN_IN_SOURCE_PATTERN.matcher(source).find();
+    }
+
+    public boolean containsForbiddenSourceFqn(String source) {
+        return isForbiddenSourceFqn(source);
     }
 
     public boolean evaluateAssertion(String assertionCode,

@@ -32,6 +32,7 @@ import java.util.Set;
  */
 public class LlmPostProcessingResponse {
 
+    private String expectedOutcome;
     private String assertionDecision;
     private String noAssertionReason;
     private String testName;
@@ -41,6 +42,14 @@ public class LlmPostProcessingResponse {
     private final List<AssertionProposal> assertions = new ArrayList<>();
 
     public LlmPostProcessingResponse() {
+    }
+
+    public String getExpectedOutcome() {
+        return expectedOutcome;
+    }
+
+    void setExpectedOutcome(String expectedOutcome) {
+        this.expectedOutcome = expectedOutcome;
     }
 
     public String getAssertionDecision() {
@@ -114,6 +123,7 @@ public class LlmPostProcessingResponse {
 
     private LlmPostProcessingResponse copy(boolean includeAssertions) {
         LlmPostProcessingResponse copy = new LlmPostProcessingResponse();
+        copy.setExpectedOutcome(expectedOutcome);
         copy.setAssertionDecision(assertionDecision);
         copy.setNoAssertionReason(noAssertionReason);
         copy.setTestName(testName);
@@ -131,7 +141,9 @@ public class LlmPostProcessingResponse {
                 copy.addAssertion(new AssertionProposal(
                         assertion.getAssertionId(), assertion.getKind(), assertion.getExpected(),
                         assertion.getActual(), assertion.getDelta(), assertion.getPurpose(),
-                        assertion.getIntent(), assertion.getCandidateId()));
+                        assertion.getIntent(), assertion.getCandidateId(),
+                        assertion.getStatementId(), assertion.getExceptionType(),
+                        assertion.getExpectedMessage()));
             }
         }
         return copy;
@@ -154,7 +166,8 @@ public class LlmPostProcessingResponse {
         GREATER,
         LESS,
         GREATER_EQUALS,
-        LESS_EQUALS
+        LESS_EQUALS,
+        EXPECT_EXCEPTION
     }
 
     public static final class CommentProposal {
@@ -184,27 +197,27 @@ public class LlmPostProcessingResponse {
         private final String purpose;
         private final String intent;
         private final String candidateId;
+        private final String statementId;
+        private final String exceptionType;
+        private final String expectedMessage;
 
         public AssertionProposal(String assertionId, AssertionKind kind, String expected,
                                  String actual, String delta, String purpose) {
-            this(assertionId, kind, expected, actual, delta, purpose, null, null);
+            this(assertionId, kind, expected, actual, delta, purpose, null, null, null, null, null);
         }
 
-        /**
-         * Creates an assertion proposal.
-         *
-         * @param assertionId the id of the assertion
-         * @param kind the kind of the assertion
-         * @param expected the expected expression
-         * @param actual the actual expression
-         * @param delta the delta for floating-point comparisons, may be null
-         * @param purpose the purpose of the assertion
-         * @param intent the intent of the assertion, may be null
-         * @param candidateId the id of the selected candidate, may be null
-         */
         public AssertionProposal(String assertionId, AssertionKind kind, String expected,
                                  String actual, String delta, String purpose,
                                  String intent, String candidateId) {
+            this(assertionId, kind, expected, actual, delta, purpose, intent, candidateId,
+                    null, null, null);
+        }
+
+        public AssertionProposal(String assertionId, AssertionKind kind, String expected,
+                                 String actual, String delta, String purpose,
+                                 String intent, String candidateId,
+                                 String statementId, String exceptionType,
+                                 String expectedMessage) {
             this.assertionId = assertionId;
             this.kind = kind;
             this.expected = expected;
@@ -213,6 +226,17 @@ public class LlmPostProcessingResponse {
             this.purpose = purpose;
             this.intent = intent;
             this.candidateId = candidateId;
+            this.statementId = statementId;
+            this.exceptionType = exceptionType;
+            this.expectedMessage = expectedMessage;
+        }
+
+        public static AssertionProposal expectException(String assertionId, String statementId,
+                                                        String exceptionType, String expectedMessage,
+                                                        String purpose, String intent) {
+            return new AssertionProposal(assertionId, AssertionKind.EXPECT_EXCEPTION,
+                    null, null, null, purpose, intent, null,
+                    statementId, exceptionType, expectedMessage);
         }
 
         public String getAssertionId() {
@@ -245,6 +269,18 @@ public class LlmPostProcessingResponse {
 
         public String getCandidateId() {
             return candidateId;
+        }
+
+        public String getStatementId() {
+            return statementId;
+        }
+
+        public String getExceptionType() {
+            return exceptionType;
+        }
+
+        public String getExpectedMessage() {
+            return expectedMessage;
         }
 
         public String getSource() {
@@ -288,9 +324,15 @@ public class LlmPostProcessingResponse {
             Map<String, Object> assertion = new LinkedHashMap<>();
             assertion.put("assertionId", proposal.getAssertionId());
             assertion.put("kind", kindOrEmpty(proposal));
-            assertion.put("actual", proposal.getActual());
-            assertion.put("expected", proposal.getExpected());
-            assertion.put("delta", proposal.getDelta());
+            if (proposal.getKind() == AssertionKind.EXPECT_EXCEPTION) {
+                assertion.put("statementId", proposal.getStatementId());
+                assertion.put("exceptionType", proposal.getExceptionType());
+                assertion.put("expectedMessage", proposal.getExpectedMessage());
+            } else {
+                assertion.put("actual", proposal.getActual());
+                assertion.put("expected", proposal.getExpected());
+                assertion.put("delta", proposal.getDelta());
+            }
             assertion.put("intent", proposal.getIntent());
             assertion.put("purpose", proposal.getPurpose());
             return assertion;

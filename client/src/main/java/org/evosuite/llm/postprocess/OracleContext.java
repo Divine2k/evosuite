@@ -261,7 +261,8 @@ final class OracleContext {
             }
         }
         return LlmPostProcessingResponseParser.context(
-                references.getStatementIds(), expressionVariableIds, callableMethods,
+                references.getStatementIds(), references.getCallableStatementIds(),
+                expressionVariableIds, callableMethods,
                 observedCandidateKeys, setupInputVariableIds, variableTypes,
                 selectableCandidates, options);
     }
