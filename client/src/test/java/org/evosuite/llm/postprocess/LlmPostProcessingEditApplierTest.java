@@ -21,25 +21,43 @@ package org.evosuite.llm.postprocess;
 
 import org.evosuite.Properties;
 import org.evosuite.assertion.Assertion;
+import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.junit.naming.methods.NumberedTestNameGenerationStrategy;
 import org.evosuite.junit.naming.methods.PresentationMetadataTestNameStrategy;
+import org.evosuite.junit.writer.TestSuiteWriter;
 import org.evosuite.testcase.DefaultTestCase;
 import org.evosuite.testcase.TestCase;
+import org.evosuite.testcase.TestChromosome;
 import org.evosuite.testcase.TestCodeVisitor;
 import org.evosuite.testcase.TestPresentationMetadata;
 import org.evosuite.testcase.execution.ExecutionResult;
+import org.evosuite.testcase.statements.ConstructorStatement;
+import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.UninterpretedStatement;
 import org.evosuite.testcase.statements.StringPrimitiveStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
+import org.evosuite.testcase.variable.VariableReference;
+import org.evosuite.testsuite.TestSuiteChromosome;
+import org.evosuite.utils.generic.GenericConstructor;
+import org.evosuite.utils.generic.GenericMethod;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -64,10 +82,18 @@ class LlmPostProcessingEditApplierTest {
     }
 
     private Properties.OutputFormat originalOutputFormat;
+    private Properties.OracleMode originalOracleMode;
+    private boolean originalExceptionOracleEnabled;
+    private String originalTargetClass;
+    private String originalClassPrefix;
 
     @BeforeEach
     void enableFeatures() {
         originalOutputFormat = Properties.TEST_FORMAT;
+        originalOracleMode = Properties.ORACLE_MODE;
+        originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
+        originalTargetClass = Properties.TARGET_CLASS;
+        originalClassPrefix = Properties.CLASS_PREFIX;
         Properties.LLM_POSTPROCESSING_TEST_NAMES = true;
         Properties.LLM_POSTPROCESSING_VARIABLE_NAMES = true;
         Properties.LLM_POSTPROCESSING_COMMENTS = true;
@@ -83,6 +109,10 @@ class LlmPostProcessingEditApplierTest {
         Properties.LLM_POSTPROCESSING_SECTION_BREAKS = true;
         Properties.LLM_POSTPROCESSING_ASSERTIONS = true;
         Properties.TEST_FORMAT = originalOutputFormat;
+        Properties.ORACLE_MODE = originalOracleMode;
+        Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
+        Properties.TARGET_CLASS = originalTargetClass;
+        Properties.CLASS_PREFIX = originalClassPrefix;
     }
 
     @Test
@@ -567,6 +597,503 @@ class LlmPostProcessingEditApplierTest {
         target.accept(visitor);
         assertTrue(visitor.getCode().contains("assertEquals(7, "));
         assertFalse(visitor.getCode().contains("assertEquals(7, v0);"));
+    }
+
+    public static final class ExceptionApplierFixture {
+        public ExceptionApplierFixture(int value) {
+            if (value < 0) {
+                throw new IllegalArgumentException("negative");
+            }
+        }
+
+        public int compute(int value) {
+            return value + 1;
+        }
+
+        public int readChecked(int value) throws IOException {
+            if (value < 0) {
+                throw new IOException("bad io");
+            }
+            return value;
+        }
+    }
+
+    public static final class ReflectiveConstructorFixture {
+        private ReflectiveConstructorFixture(int value) {
+            if (value < 0) {
+                throw new IllegalArgumentException("private negative");
+            }
+        }
+    }
+
+    @Test
+    void apply_wrapsMethodStatementWithExpectedExceptionAndChopsTrailingStatements() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.TARGET_CLASS = ExceptionApplierFixture.class.getName();
+        Properties.CLASS_PREFIX = ExceptionApplierFixture.class.getPackage().getName();
+
+        DefaultTestCase test = new DefaultTestCase();
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, -1));
+        VariableReference fixture = test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg)));
+        VariableReference firstResult = test.addStatement(new MethodStatement(
+                test,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                        ExceptionApplierFixture.class),
+                fixture,
+                Collections.singletonList(arg)));
+        test.addStatement(new MethodStatement(
+                test,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                        ExceptionApplierFixture.class),
+                fixture,
+                Collections.singletonList(firstResult)));
+
+        LlmPostProcessingReferences references = LlmPostProcessingReferences.from(test);
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        String json = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"variableNames\":{\"v0\":\"negativeInput\",\"v1\":\"fixture\",\"v2\":\"firstOut\",\"v3\":\"trailingOut\"},"
+                + "\"comments\":["
+                + "{\"afterStatementId\":\"s0\",\"text\":\"Prepare negative input.\"},"
+                + "{\"afterStatementId\":\"s2\",\"text\":\"Trigger documented exception.\"},"
+                + "{\"afterStatementId\":\"s3\",\"text\":\"Trailing comment.\"}],"
+                + "\"sectionBreaksAfter\":[\"s1\",\"s2\",\"s3\"],"
+                + "\"assertions\":[{\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s2\",\"exceptionType\":\"IllegalArgumentException\","
+                + "\"expectedMessage\":\"negative\",\"purpose\":\"Negative inputs must fail.\"}]"
+                + "}";
+        LlmPostProcessingResponse response = LlmPostProcessingResponseParser.parse(
+                json, references.toParseContext(options)).getResponse();
+
+        LlmPostProcessingEditApplier.ApplyResult result = LlmPostProcessingEditApplier.apply(
+                test, references, response, true, null, options);
+
+        assertEquals(1, result.getAssertionsApplied());
+        assertEquals(3, test.size());
+        assertTrue(test.hasAssertions());
+        assertEquals(1, test.getStatement(2).getAssertions().size());
+        assertInstanceOf(ExpectedExceptionAssertion.class, result.getAppliedAssertions().get(0));
+        TestPresentationMetadata metadata = TestPresentationMetadata.get(test);
+        assertEquals("negativeInput", metadata.getVariableName(0));
+        assertNull(metadata.getVariableName(3));
+        assertEquals(1, metadata.getCommentsAfter(0).size());
+        assertEquals(1, metadata.getCommentsAfter(2).size());
+        assertTrue(metadata.getCommentsAfter(3).isEmpty());
+        assertTrue(metadata.hasSectionBreakAfter(1));
+        assertFalse(metadata.hasSectionBreakAfter(2));
+
+        for (Properties.OutputFormat format : new Properties.OutputFormat[]{
+                Properties.OutputFormat.JUNIT3,
+                Properties.OutputFormat.JUNIT4,
+                Properties.OutputFormat.JUNIT5}) {
+            Properties.TEST_FORMAT = format;
+            TestCodeVisitor visitor = new TestCodeVisitor();
+            test.accept(visitor);
+            String code = visitor.getCode();
+            assertTrue(code.contains("// Negative inputs must fail."), code);
+            assertTrue(code.contains("try {"), code);
+            assertTrue(code.contains("fixture.compute(negativeInput);"), code);
+            assertTrue(code.contains("fail(\"Expecting exception: IllegalArgumentException\");"), code);
+            assertTrue(code.contains("} catch (IllegalArgumentException e) {"), code);
+            assertTrue(code.contains("assertTrue(e.getMessage() != null && e.getMessage().contains(\"negative\"));"), code);
+            assertFalse(code.contains("verifyException("), code);
+            assertFalse(code.contains("// Undeclared exception!"), code);
+            assertFalse(code.contains("trailingOut"), code);
+            assertFalse(code.contains("Trailing comment."), code);
+        }
+    }
+
+    @Test
+    void apply_wrapsConstructorStatementWithExpectedExceptionAndChopsDependentCalls() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.TARGET_CLASS = ExceptionApplierFixture.class.getName();
+        Properties.CLASS_PREFIX = ExceptionApplierFixture.class.getPackage().getName();
+
+        DefaultTestCase test = new DefaultTestCase();
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, -5));
+        VariableReference fixture = test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg)));
+        test.addStatement(new MethodStatement(
+                test,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                        ExceptionApplierFixture.class),
+                fixture,
+                Collections.singletonList(arg)));
+
+        LlmPostProcessingReferences references = LlmPostProcessingReferences.from(test);
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        String json = "{"
+                + "\"schemaVersion\":2,"
+                + "\"expectedOutcome\":\"THROWS\","
+                + "\"assertions\":[{\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\","
+                + "\"statementId\":\"s1\",\"exceptionType\":\"java.lang.IllegalArgumentException\"}]"
+                + "}";
+        LlmPostProcessingResponse response = LlmPostProcessingResponseParser.parse(
+                json, references.toParseContext(options)).getResponse();
+
+        LlmPostProcessingEditApplier.ApplyResult result = LlmPostProcessingEditApplier.apply(
+                test, references, response, true, null, options);
+
+        assertEquals(1, result.getAssertionsApplied());
+        assertEquals(2, test.size());
+        TestCodeVisitor visitor = new TestCodeVisitor();
+        test.accept(visitor);
+        String code = visitor.getCode();
+        assertTrue(code.contains("try {"), code);
+        assertTrue(code.contains("new LlmPostProcessingEditApplierTest.ExceptionApplierFixture("), code);
+        assertTrue(code.contains("fail(\"Expecting exception: IllegalArgumentException\");"), code);
+        assertTrue(code.contains("} catch (IllegalArgumentException e) {"), code);
+        assertFalse(code.contains(".compute("), code);
+        assertFalse(code.contains("= null;"), code);
+    }
+
+    @Test
+    void testCodeVisitor_usesCheckedExceptionGuardOnlyWhenNotDeclared() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        DefaultTestCase declaredTest = new DefaultTestCase();
+        VariableReference arg1 = declaredTest.addStatement(new IntPrimitiveStatement(declaredTest, -1));
+        VariableReference fixture1 = declaredTest.addStatement(new ConstructorStatement(
+                declaredTest,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg1)));
+        declaredTest.addStatement(new MethodStatement(
+                declaredTest,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("readChecked", int.class),
+                        ExceptionApplierFixture.class),
+                fixture1,
+                Collections.singletonList(arg1)));
+        declaredTest.getStatement(2).addAssertion(new ExpectedExceptionAssertion(
+                "a0", IOException.class.getCanonicalName(), "bad io", null));
+
+        TestCodeVisitor declaredVisitor = new TestCodeVisitor();
+        declaredTest.accept(declaredVisitor);
+        String declaredCode = declaredVisitor.getCode();
+        assertTrue(declaredCode.contains("} catch (IOException e) {"), declaredCode);
+        assertFalse(declaredCode.contains("instanceof IOException"), declaredCode);
+        assertTrue(declaredVisitor.getImports().contains(IOException.class));
+
+        DefaultTestCase undeclaredTest = new DefaultTestCase();
+        VariableReference arg2 = undeclaredTest.addStatement(new IntPrimitiveStatement(undeclaredTest, -1));
+        VariableReference fixture2 = undeclaredTest.addStatement(new ConstructorStatement(
+                undeclaredTest,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg2)));
+        undeclaredTest.addStatement(new MethodStatement(
+                undeclaredTest,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                        ExceptionApplierFixture.class),
+                fixture2,
+                Collections.singletonList(arg2)));
+        undeclaredTest.getStatement(2).addAssertion(new ExpectedExceptionAssertion(
+                "a0", IOException.class.getCanonicalName(), "bad io", null));
+
+        TestCodeVisitor undeclaredVisitor = new TestCodeVisitor();
+        undeclaredTest.accept(undeclaredVisitor);
+        String undeclaredCode = undeclaredVisitor.getCode();
+        assertTrue(undeclaredCode.contains("} catch (Throwable e) {"), undeclaredCode);
+        assertTrue(undeclaredCode.contains("if (!(e instanceof IOException)) {"), undeclaredCode);
+        assertTrue(undeclaredCode.contains("throw e;"), undeclaredCode);
+        assertTrue(undeclaredCode.contains("assertTrue(e.getMessage() != null && e.getMessage().contains(\"bad io\"));"),
+                undeclaredCode);
+        assertTrue(undeclaredVisitor.getImports().contains(IOException.class));
+    }
+
+    @Test
+    void testCodeVisitor_suppressesAutomaticWrapThrowingInIntendedExceptionMode() throws Exception {
+        DefaultTestCase test = new DefaultTestCase();
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, 1));
+        VariableReference fixture = test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg)));
+        test.addStatement(new MethodStatement(
+                test,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                        ExceptionApplierFixture.class),
+                fixture,
+                Collections.singletonList(arg)));
+        ExecutionResult executionResult = new ExecutionResult(test);
+        executionResult.reportNewThrownException(2, new NullPointerException("mutant crash"));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        TestCodeVisitor regressionVisitor = new TestCodeVisitor();
+        regressionVisitor.setExceptions(executionResult.getCopyOfExceptionMapping());
+        test.accept(regressionVisitor);
+        assertTrue(regressionVisitor.getCode().contains("catch(NullPointerException"),
+                regressionVisitor.getCode());
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        TestCodeVisitor intendedValueOnlyVisitor = new TestCodeVisitor();
+        intendedValueOnlyVisitor.setExceptions(executionResult.getCopyOfExceptionMapping());
+        test.accept(intendedValueOnlyVisitor);
+        assertTrue(intendedValueOnlyVisitor.getCode().contains("catch(NullPointerException"),
+                intendedValueOnlyVisitor.getCode());
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        TestCodeVisitor intendedNormalVisitor = new TestCodeVisitor();
+        intendedNormalVisitor.setExceptions(executionResult.getCopyOfExceptionMapping());
+        test.accept(intendedNormalVisitor);
+        String normalCode = intendedNormalVisitor.getCode();
+        assertFalse(normalCode.contains("try {"), normalCode);
+        assertFalse(normalCode.contains("NullPointerException"), normalCode);
+        assertFalse(normalCode.contains("// Undeclared exception!"), normalCode);
+
+        test.getStatement(2).addAssertion(new ExpectedExceptionAssertion(
+                "a0", IllegalArgumentException.class.getCanonicalName(), null, null));
+        TestCodeVisitor intendedExceptionVisitor = new TestCodeVisitor();
+        intendedExceptionVisitor.setExceptions(executionResult.getCopyOfExceptionMapping());
+        test.accept(intendedExceptionVisitor);
+        String exceptionCode = intendedExceptionVisitor.getCode();
+        assertTrue(exceptionCode.contains("fail(\"Expecting exception: IllegalArgumentException\");"),
+                exceptionCode);
+        assertTrue(exceptionCode.contains("} catch (IllegalArgumentException e) {"), exceptionCode);
+        assertFalse(exceptionCode.contains("NullPointerException"), exceptionCode);
+        assertFalse(exceptionCode.contains("verifyException("), exceptionCode);
+    }
+
+    @Test
+    void expectedExceptionAssertion_participatesInCloneSerializationUnstableAndReconciliation() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        DefaultTestCase test = new DefaultTestCase();
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, -1));
+        test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg)));
+        ExpectedExceptionAssertion assertion = new ExpectedExceptionAssertion(
+                "a0", IllegalArgumentException.class.getCanonicalName(), "negative", "Must reject negative");
+        assertion.setComment("// Must reject negative");
+        test.getStatement(1).addAssertion(assertion);
+
+        DefaultTestCase cloned = test.clone();
+        assertEquals(1, cloned.getAssertions().size());
+        assertInstanceOf(ExpectedExceptionAssertion.class, cloned.getAssertions().get(0));
+
+        DefaultTestCase restored = roundTrip(test);
+        assertEquals(1, restored.getAssertions().size());
+        assertInstanceOf(ExpectedExceptionAssertion.class, restored.getAssertions().get(0));
+
+        restored.setUnstable(true);
+        TestCodeVisitor unstableVisitor = new TestCodeVisitor();
+        restored.accept(unstableVisitor);
+        String unstableCode = unstableVisitor.getCode();
+        assertTrue(unstableCode.contains("// fail(\"Expecting exception: IllegalArgumentException\");"),
+                unstableCode);
+        assertTrue(unstableCode.contains("// assertTrue("), unstableCode);
+
+        TestSuiteChromosome suite = new TestSuiteChromosome();
+        TestChromosome chromosome = new TestChromosome();
+        chromosome.setTestCase(test);
+        suite.addTest(chromosome);
+        assertEquals(1, PostProcessingAssertionReconciler.countTemplateAssertions(suite));
+        PostProcessingAssertionReconciler.Reconciliation reconciliation =
+                PostProcessingAssertionReconciler.reconcile(suite, 1, true);
+        assertEquals(1, reconciliation.shipped());
+        assertEquals(0, reconciliation.removedUnstable());
+        String signature = LlmPostProcessor.assertionSignatureForSession(assertion);
+        assertEquals(Integer.valueOf(1), reconciliation.shippedBySignature().get(signature));
+
+        PostProcessingSession session = new PostProcessingSession();
+        session.recordCompileRemoved(Collections.<TestCase>singletonList(test));
+        assertEquals(Integer.valueOf(1), session.compileRemovedAssertions.get(signature));
+    }
+
+    @Test
+    void testCodeVisitor_unwrapsInvocationTargetExceptionForReflectiveConstructors() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        Constructor<ReflectiveConstructorFixture> privateCtor =
+                ReflectiveConstructorFixture.class.getDeclaredConstructor(int.class);
+
+        DefaultTestCase test = new DefaultTestCase();
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, -1));
+        test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(privateCtor, ReflectiveConstructorFixture.class),
+                Collections.singletonList(arg)));
+        TestPresentationMetadata.getOrCreate(test).putVariableName(0, "cause");
+        test.getStatement(1).addAssertion(new ExpectedExceptionAssertion(
+                "a0", IllegalArgumentException.class.getCanonicalName(), "private negative", null));
+
+        TestCodeVisitor visitor = new TestCodeVisitor();
+        test.accept(visitor);
+        String code = visitor.getCode();
+        assertTrue(code.contains(".newInstance("), code);
+        assertTrue(code.contains("} catch (InvocationTargetException e) {"), code);
+        assertTrue(code.contains("Throwable cause1 = e.getCause();"), code);
+        assertTrue(code.contains("if (!(cause1 instanceof IllegalArgumentException)) {"), code);
+        assertTrue(code.contains("throw cause1 != null ? cause1 : e;"), code);
+        assertTrue(code.contains("assertTrue(cause1.getMessage() != null && cause1.getMessage().contains(\"private negative\"));"),
+                code);
+        assertTrue(visitor.getImports().contains(InvocationTargetException.class));
+    }
+
+    @Test
+    void testCodeVisitor_placesFailAfterCatchForAssertionErrorAndSupertypes() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        for (Class<?> exType : new Class<?>[]{AssertionError.class, Throwable.class}) {
+            DefaultTestCase test = new DefaultTestCase();
+            VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, 1));
+            VariableReference fixture = test.addStatement(new ConstructorStatement(
+                    test,
+                    new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                            ExceptionApplierFixture.class),
+                    Collections.singletonList(arg)));
+            test.addStatement(new MethodStatement(
+                    test,
+                    new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                            ExceptionApplierFixture.class),
+                    fixture,
+                    Collections.singletonList(arg)));
+            TestPresentationMetadata.getOrCreate(test).putVariableName(0, "threw");
+            test.getStatement(2).addAssertion(new ExpectedExceptionAssertion(
+                    "a0", exType.getCanonicalName(), "boom", null));
+
+            TestCodeVisitor visitor = new TestCodeVisitor();
+            test.accept(visitor);
+            String code = visitor.getCode();
+            String simpleName = exType.getSimpleName();
+            assertTrue(code.contains("boolean threw1 = false;"), code);
+            assertTrue(code.contains("} catch (" + simpleName + " e) {"), code);
+            assertTrue(code.contains("threw1 = true;"), code);
+            assertTrue(code.contains("if (!threw1) {"), code);
+            int catchIndex = code.indexOf("} catch (" + simpleName + " e) {");
+            int failIndex = code.indexOf("fail(\"Expecting exception: " + simpleName + "\");");
+            assertTrue(catchIndex >= 0 && failIndex > catchIndex, code);
+        }
+    }
+
+    @Test
+    void apply_preservesTrailingReadabilityMetadataWhenExpectedExceptionIsInvalid() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+        DefaultTestCase test = new DefaultTestCase();
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, 1));
+        VariableReference fixture = test.addStatement(new ConstructorStatement(
+                test,
+                new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                        ExceptionApplierFixture.class),
+                Collections.singletonList(arg)));
+        test.addStatement(new MethodStatement(
+                test,
+                new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                        ExceptionApplierFixture.class),
+                fixture,
+                Collections.singletonList(arg)));
+
+        LlmPostProcessingReferences references = LlmPostProcessingReferences.from(test);
+        PostProcessingOptions options = PostProcessingOptions.fromProperties();
+        LlmPostProcessingResponse response = new LlmPostProcessingResponse();
+        response.setExpectedOutcome("THROWS");
+        response.addVariableName("v2", "computedResult");
+        response.addComment(new LlmPostProcessingResponse.CommentProposal("s2", "Compute next value."));
+        response.addSectionBreakAfter("s1");
+        response.addAssertion(LlmPostProcessingResponse.AssertionProposal.expectException(
+                "   ", "s1", IllegalArgumentException.class.getCanonicalName(), null, "INTENDED", null));
+
+        LlmPostProcessingEditApplier.ApplyResult result = LlmPostProcessingEditApplier.apply(
+                test, references, response, true, null, options);
+
+        assertEquals(0, result.getAssertionsApplied());
+        assertEquals(3, test.size());
+        assertFalse(test.hasAssertions());
+        assertEquals(1, result.getVariableNamesApplied());
+        assertEquals(1, result.getCommentsApplied());
+        assertEquals(1, result.getSectionBreaksApplied());
+        TestPresentationMetadata metadata = TestPresentationMetadata.get(test);
+        assertEquals("computedResult", metadata.getVariableName(2));
+        assertEquals("Compute next value.", metadata.getCommentsAfter(2).get(0));
+        assertTrue(metadata.hasSectionBreakAfter(1));
+    }
+
+    @Test
+    void testSuiteWriter_preservesExceptionAndTrailingValueOraclesInIntendedExceptionMode(@TempDir Path tempDir)
+            throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        Properties.TARGET_CLASS = ExceptionApplierFixture.class.getName();
+        Properties.CLASS_PREFIX = ExceptionApplierFixture.class.getPackage().getName();
+        boolean originalScaffolding = Properties.TEST_SCAFFOLDING;
+        try {
+            Properties.TEST_SCAFFOLDING = false;
+
+            DefaultTestCase exceptionTest = new DefaultTestCase();
+            VariableReference arg1 = exceptionTest.addStatement(new IntPrimitiveStatement(exceptionTest, -1));
+            exceptionTest.addStatement(new ConstructorStatement(
+                    exceptionTest,
+                    new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                            ExceptionApplierFixture.class),
+                    Collections.singletonList(arg1)));
+            exceptionTest.getStatement(1).addAssertion(new ExpectedExceptionAssertion(
+                    "a0", IllegalArgumentException.class.getCanonicalName(), "negative", null));
+            ExecutionResult exceptionResult = new ExecutionResult(exceptionTest);
+            exceptionResult.reportNewThrownException(1, new IllegalArgumentException("negative"));
+
+            DefaultTestCase normalTest = new DefaultTestCase();
+            VariableReference arg2 = normalTest.addStatement(new IntPrimitiveStatement(normalTest, -1));
+            VariableReference fixture2 = normalTest.addStatement(new ConstructorStatement(
+                    normalTest,
+                    new GenericConstructor(ExceptionApplierFixture.class.getConstructor(int.class),
+                            ExceptionApplierFixture.class),
+                    Collections.singletonList(arg2)));
+            normalTest.addStatement(new MethodStatement(
+                    normalTest,
+                    new GenericMethod(ExceptionApplierFixture.class.getMethod("compute", int.class),
+                            ExceptionApplierFixture.class),
+                    fixture2,
+                    Collections.singletonList(arg2)));
+            LlmPostProcessingReferences normalRefs = LlmPostProcessingReferences.from(normalTest);
+            LlmPostProcessingResponse normalResponse = LlmPostProcessingResponseParser.parse(
+                    "{\"schemaVersion\":2,\"expectedOutcome\":\"NORMAL\","
+                            + "\"assertions\":[{\"assertionId\":\"a0\",\"kind\":\"EQUALS\","
+                            + "\"expected\":\"0\",\"actual\":\"v2\"}]}",
+                    normalRefs.toParseContext(PostProcessingOptions.fromProperties())).getResponse();
+            LlmPostProcessingEditApplier.apply(normalTest, normalRefs, normalResponse, true, null,
+                    PostProcessingOptions.fromProperties());
+            ExecutionResult normalResult = new ExecutionResult(normalTest);
+            normalResult.reportNewThrownException(1, new IllegalArgumentException("negative"));
+
+            TestSuiteWriter writer = new TestSuiteWriter();
+            writer.insertTest(exceptionTest);
+            writer.insertTest(normalTest);
+            List<File> generated = writer.writeTestSuite("ExceptionWriter_ESTest", tempDir.toString(),
+                    java.util.Arrays.asList(exceptionResult, normalResult));
+            assertFalse(generated.isEmpty());
+            String written = new String(
+                    Files.readAllBytes(generated.get(0).toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(written.contains("fail(\"Expecting exception: IllegalArgumentException\");"), written);
+            assertTrue(written.contains("} catch (IllegalArgumentException e) {"), written);
+            assertTrue(written.contains("assertEquals(0, "), written);
+            assertFalse(written.contains("verifyException("), written);
+        } finally {
+            Properties.TEST_SCAFFOLDING = originalScaffolding;
+        }
     }
 
     private static DefaultTestCase roundTrip(DefaultTestCase source) throws Exception {

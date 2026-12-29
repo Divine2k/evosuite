@@ -19,6 +19,9 @@
  */
 package org.evosuite.llm.postprocess;
 
+import org.evosuite.Properties;
+import org.evosuite.assertion.Assertion;
+import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.TestCodeVisitor;
@@ -59,7 +62,7 @@ public final class LlmPostProcessingEditApplier {
                                     LlmPostProcessingResponse response, boolean assertionsAllowed,
                                     ExecutionResult executionResult, PostProcessingOptions options) {
         if (test == null || references == null || response == null) {
-            return new ApplyResult(0, 0, 0, 0, java.util.Collections.<TemplateCodeAssertion>emptyList());
+            return new ApplyResult(0, 0, 0, 0, java.util.Collections.<Assertion>emptyList());
         }
         if (options == null) {
             throw new IllegalArgumentException("Post-processing options are required");
@@ -67,14 +70,28 @@ public final class LlmPostProcessingEditApplier {
         PostProcessingOptions.Features features = options.features();
         TestPresentationMetadata metadata = TestPresentationMetadata.getOrCreate(test);
         TestPresentationMetadata originalMetadata = metadata.copy();
-        Integer firstExceptionPosition = executionResult == null
+        boolean suppressAutoWrap = shouldSuppressAutomaticExceptionWrapping(options);
+        Integer firstExceptionPosition = suppressAutoWrap || executionResult == null
                 ? null
                 : executionResult.getFirstPositionOfThrownException();
+        LlmPostProcessingResponse.AssertionProposal expectedExceptionProposal =
+                findExpectedExceptionProposal(test, references, response, assertionsAllowed, options);
+        ExpectedExceptionAssertion candidateExceptionAssertion = null;
+        Integer expectedExceptionPosition = null;
+        if (expectedExceptionProposal != null) {
+            ExpectedExceptionAssertion candidate = toExpectedExceptionAssertion(expectedExceptionProposal);
+            int position = references.getStatementPosition(expectedExceptionProposal.getStatementId());
+            if (candidate != null && candidate.isValid()
+                    && canApplyExpectedException(test, position, candidate, executionResult, options)) {
+                candidateExceptionAssertion = candidate;
+                expectedExceptionPosition = position;
+            }
+        }
         int testNames = 0;
         int variableNames = 0;
         int comments = 0;
         int sectionBreaks = 0;
-        List<TemplateCodeAssertion> appliedAssertions = new ArrayList<>();
+        List<Assertion> appliedAssertions = new ArrayList<>();
 
         if (features.testNames() && response.getTestName() != null) {
             metadata.setTestName(response.getTestName());
@@ -87,9 +104,13 @@ public final class LlmPostProcessingEditApplier {
                 if (!references.hasVariableId(entry.getKey())) {
                     continue;
                 }
-                proposalsByPosition.put(references.getVariablePosition(entry.getKey()), entry.getValue());
+                int position = references.getVariablePosition(entry.getKey());
+                if (expectedExceptionPosition != null && position > expectedExceptionPosition) {
+                    continue;
+                }
+                proposalsByPosition.put(position, entry.getValue());
             }
-            Map<Integer, String> currentNames = renderedVariableNames(test, executionResult);
+            Map<Integer, String> currentNames = renderedVariableNames(test, executionResult, options);
             Set<String> usedNames = new LinkedHashSet<>(currentNames.values());
             for (Integer renamedPosition : proposalsByPosition.keySet()) {
                 usedNames.remove(currentNames.get(renamedPosition));
@@ -106,7 +127,11 @@ public final class LlmPostProcessingEditApplier {
                     continue;
                 }
                 int position = references.getStatementPosition(comment.getAfterStatementId());
-                if (isAfterTerminatingException(position, firstExceptionPosition)) {
+                if (expectedExceptionPosition != null) {
+                    if (position > expectedExceptionPosition) {
+                        continue;
+                    }
+                } else if (isAfterTerminatingException(position, firstExceptionPosition)) {
                     continue;
                 }
                 metadata.addCommentAfter(position, comment.getText());
@@ -120,7 +145,11 @@ public final class LlmPostProcessingEditApplier {
                     continue;
                 }
                 int position = references.getStatementPosition(statementId);
-                if (isAfterTerminatingException(position, firstExceptionPosition)) {
+                if (expectedExceptionPosition != null) {
+                    if (position >= expectedExceptionPosition) {
+                        continue;
+                    }
+                } else if (isAfterTerminatingException(position, firstExceptionPosition)) {
                     continue;
                 }
                 metadata.addSectionBreakAfter(position);
@@ -129,7 +158,7 @@ public final class LlmPostProcessingEditApplier {
         }
 
         if (testNames > 0 || variableNames > 0 || comments > 0 || sectionBreaks > 0) {
-            if (!canRender(test, executionResult)) {
+            if (!canRender(test, executionResult, options)) {
                 metadata.replaceWith(originalMetadata);
                 testNames = 0;
                 variableNames = 0;
@@ -139,31 +168,52 @@ public final class LlmPostProcessingEditApplier {
         }
 
         if (assertionsAllowed && features.assertions() && test.size() > 0) {
-            List<AttachedAssertion> attached = new ArrayList<>();
-            for (LlmPostProcessingResponse.AssertionProposal proposal : response.getAssertions()) {
-                TemplateCodeAssertion assertion = toTemplateAssertionForValidation(proposal, references);
-                if (assertion == null) {
-                    continue;
+            if (candidateExceptionAssertion != null) {
+                boolean applyException = canApplyExpectedException(
+                        test, expectedExceptionPosition, candidateExceptionAssertion, executionResult, options);
+                if (!applyException && (testNames > 0 || variableNames > 0 || comments > 0 || sectionBreaks > 0)) {
+                    metadata.replaceWith(originalMetadata);
+                    testNames = 0;
+                    variableNames = 0;
+                    comments = 0;
+                    sectionBreaks = 0;
+                    applyException = canApplyExpectedException(
+                            test, expectedExceptionPosition, candidateExceptionAssertion, executionResult, options);
                 }
-                Statement host = test.getStatement(test.size() - 1);
-                try {
-                    assertion.setStatement(host);
-                    host.addAssertion(assertion);
-                    attached.add(new AttachedAssertion(host, assertion));
-                    appliedAssertions.add(assertion);
-                } catch (RuntimeException | AssertionError e) {
+                if (applyException) {
+                    test.chop(expectedExceptionPosition + 1);
+                    Statement host = test.getStatement(expectedExceptionPosition);
+                    candidateExceptionAssertion.setStatement(host);
+                    host.addAssertion(candidateExceptionAssertion);
+                    appliedAssertions.add(candidateExceptionAssertion);
+                }
+            } else if (!hasAnyExceptionProposal(response)) {
+                List<AttachedAssertion> attached = new ArrayList<>();
+                for (LlmPostProcessingResponse.AssertionProposal proposal : response.getAssertions()) {
+                    TemplateCodeAssertion assertion = toTemplateAssertionForValidation(proposal, references);
+                    if (assertion == null) {
+                        continue;
+                    }
+                    Statement host = test.getStatement(test.size() - 1);
+                    try {
+                        assertion.setStatement(host);
+                        host.addAssertion(assertion);
+                        attached.add(new AttachedAssertion(host, assertion));
+                        appliedAssertions.add(assertion);
+                    } catch (RuntimeException | AssertionError e) {
+                        for (AttachedAssertion attachedAssertion : attached) {
+                            attachedAssertion.host.removeAssertion(attachedAssertion.assertion);
+                        }
+                        appliedAssertions.clear();
+                        break;
+                    }
+                }
+                if (!appliedAssertions.isEmpty() && !canRender(test, executionResult, options)) {
                     for (AttachedAssertion attachedAssertion : attached) {
                         attachedAssertion.host.removeAssertion(attachedAssertion.assertion);
                     }
                     appliedAssertions.clear();
-                    break;
                 }
-            }
-            if (!appliedAssertions.isEmpty() && !canRender(test, executionResult)) {
-                for (AttachedAssertion attachedAssertion : attached) {
-                    attachedAssertion.host.removeAssertion(attachedAssertion.assertion);
-                }
-                appliedAssertions.clear();
             }
         }
 
@@ -196,6 +246,97 @@ public final class LlmPostProcessingEditApplier {
         return assertion;
     }
 
+    static ExpectedExceptionAssertion toExpectedExceptionAssertion(
+            LlmPostProcessingResponse.AssertionProposal proposal) {
+        if (proposal == null
+                || proposal.getKind() != LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION
+                || proposal.getExceptionType() == null
+                || proposal.getExceptionType().trim().isEmpty()) {
+            return null;
+        }
+        ExpectedExceptionAssertion assertion = new ExpectedExceptionAssertion(
+                proposal.getAssertionId(),
+                proposal.getExceptionType(),
+                proposal.getExpectedMessage(),
+                proposal.getPurpose());
+        if (proposal.getPurpose() != null && !proposal.getPurpose().trim().isEmpty()) {
+            assertion.setComment("// " + proposal.getPurpose().trim());
+        }
+        return assertion;
+    }
+
+    private static boolean shouldSuppressAutomaticExceptionWrapping(PostProcessingOptions options) {
+        return options != null
+                && options.oracleMode() == Properties.OracleMode.INTENDED
+                && options.exceptionOracleEnabled();
+    }
+
+    private static boolean hasAnyExceptionProposal(LlmPostProcessingResponse response) {
+        if (response == null) {
+            return false;
+        }
+        for (LlmPostProcessingResponse.AssertionProposal proposal : response.getAssertions()) {
+            if (proposal != null
+                    && proposal.getKind() == LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static LlmPostProcessingResponse.AssertionProposal findExpectedExceptionProposal(
+            TestCase test,
+            LlmPostProcessingReferences references,
+            LlmPostProcessingResponse response,
+            boolean assertionsAllowed,
+            PostProcessingOptions options) {
+        if (!assertionsAllowed || !options.features().assertions()
+                || !shouldSuppressAutomaticExceptionWrapping(options)
+                || test == null || test.size() == 0
+                || references == null || response == null) {
+            return null;
+        }
+        List<LlmPostProcessingResponse.AssertionProposal> assertions = response.getAssertions();
+        if (assertions.size() != 1) {
+            return null;
+        }
+        LlmPostProcessingResponse.AssertionProposal proposal = assertions.get(0);
+        if (proposal == null
+                || proposal.getKind() != LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION) {
+            return null;
+        }
+        String statementId = proposal.getStatementId();
+        if (!references.hasCallableStatementId(statementId)) {
+            return null;
+        }
+        int position = references.getStatementPosition(statementId);
+        if (position < 0 || position >= test.size()) {
+            return null;
+        }
+        if (proposal.getExceptionType() == null || proposal.getExceptionType().trim().isEmpty()) {
+            return null;
+        }
+        return proposal;
+    }
+
+    private static boolean canApplyExpectedException(TestCase test,
+                                                     int targetPosition,
+                                                     ExpectedExceptionAssertion assertion,
+                                                     ExecutionResult executionResult,
+                                                     PostProcessingOptions options) {
+        try {
+            TestCase candidate = test.clone();
+            candidate.chop(targetPosition + 1);
+            Statement host = candidate.getStatement(targetPosition);
+            Assertion clonedAssertion = assertion.clone(candidate);
+            clonedAssertion.setStatement(host);
+            host.addAssertion(clonedAssertion);
+            return canRender(candidate, executionResult, options);
+        } catch (RuntimeException | AssertionError e) {
+            return false;
+        }
+    }
+
     private static String uniqueName(String requestedName, Set<String> usedNames) {
         String base = requestedName == null ? "value" : requestedName.trim();
         if (base.isEmpty()) {
@@ -217,26 +358,33 @@ public final class LlmPostProcessingEditApplier {
         return firstExceptionPosition != null && position >= firstExceptionPosition;
     }
 
-    private static boolean canRender(TestCase test, ExecutionResult executionResult) {
+    private static boolean canRender(TestCase test,
+                                     ExecutionResult executionResult,
+                                     PostProcessingOptions options) {
         try {
-            if (executionResult == null) {
-                test.toCode();
-            } else {
-                test.toCode(executionResult.getCopyOfExceptionMapping());
+            TestCodeVisitor visitor = new TestCodeVisitor();
+            visitor.setSuppressAutomaticExceptionWrapping(shouldSuppressAutomaticExceptionWrapping(options));
+            if (executionResult != null) {
+                visitor.setExceptions(executionResult.getCopyOfExceptionMapping());
             }
+            test.accept(visitor);
+            visitor.getCode();
             return true;
         } catch (RuntimeException | AssertionError e) {
             return false;
         }
     }
 
-    private static Map<Integer, String> renderedVariableNames(TestCase test, ExecutionResult executionResult) {
+    private static Map<Integer, String> renderedVariableNames(TestCase test,
+                                                              ExecutionResult executionResult,
+                                                              PostProcessingOptions options) {
         Map<Integer, String> names = new LinkedHashMap<>();
         if (test == null) {
             return names;
         }
         try {
             TestCodeVisitor visitor = new TestCodeVisitor();
+            visitor.setSuppressAutomaticExceptionWrapping(shouldSuppressAutomaticExceptionWrapping(options));
             if (executionResult != null) {
                 visitor.setExceptions(executionResult.getCopyOfExceptionMapping());
             }
@@ -247,7 +395,6 @@ public final class LlmPostProcessingEditApplier {
                 }
             }
         } catch (RuntimeException | AssertionError ignored) {
-            // The category render check remains the authoritative fallback.
         }
         return names;
     }
@@ -279,11 +426,11 @@ public final class LlmPostProcessingEditApplier {
         private final int variableNamesApplied;
         private final int commentsApplied;
         private final int sectionBreaksApplied;
-        private final List<TemplateCodeAssertion> appliedAssertions;
+        private final List<Assertion> appliedAssertions;
 
         private ApplyResult(int testNamesApplied, int variableNamesApplied,
                             int commentsApplied, int sectionBreaksApplied,
-                            List<TemplateCodeAssertion> appliedAssertions) {
+                            List<Assertion> appliedAssertions) {
             this.testNamesApplied = testNamesApplied;
             this.variableNamesApplied = variableNamesApplied;
             this.commentsApplied = commentsApplied;
@@ -312,12 +459,7 @@ public final class LlmPostProcessingEditApplier {
             return appliedAssertions.size();
         }
 
-        /**
-         * Returns the assertions that were attached to the test.
-         *
-         * @return the applied assertions
-         */
-        public List<TemplateCodeAssertion> getAppliedAssertions() {
+        public List<Assertion> getAppliedAssertions() {
             return appliedAssertions;
         }
 

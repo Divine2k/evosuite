@@ -20,6 +20,7 @@
 package org.evosuite.llm.postprocess;
 
 import org.evosuite.assertion.Assertion;
+import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.TestChromosome;
@@ -73,11 +74,11 @@ final class PostProcessingAssertionReconciler {
                     continue;
                 }
                 for (Assertion assertion : test.getAssertions()) {
-                    if (assertion instanceof TemplateCodeAssertion) {
+                    if (isPostProcessingAssertion(assertion)) {
                         shipped++;
                         if (collectSignatures) {
                             shippedBySignature.merge(LlmPostProcessor.assertionSignatureForSession(
-                                    (TemplateCodeAssertion) assertion), 1, Integer::sum);
+                                    assertion), 1, Integer::sum);
                         }
                     }
                 }
@@ -94,11 +95,16 @@ final class PostProcessingAssertionReconciler {
         }
         int count = 0;
         for (Assertion assertion : test.getAssertions()) {
-            if (assertion instanceof TemplateCodeAssertion) {
+            if (isPostProcessingAssertion(assertion)) {
                 count++;
             }
         }
         return count;
+    }
+
+    private static boolean isPostProcessingAssertion(Assertion assertion) {
+        return assertion instanceof TemplateCodeAssertion
+                || assertion instanceof ExpectedExceptionAssertion;
     }
 
     static final class Reconciliation {

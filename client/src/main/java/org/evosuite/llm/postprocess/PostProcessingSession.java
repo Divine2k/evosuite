@@ -46,10 +46,9 @@ final class PostProcessingSession {
                 continue;
             }
             for (org.evosuite.assertion.Assertion assertion : test.getAssertions()) {
-                if (assertion instanceof org.evosuite.assertion.TemplateCodeAssertion) {
-                    org.evosuite.assertion.TemplateCodeAssertion template =
-                            (org.evosuite.assertion.TemplateCodeAssertion) assertion;
-                    String signature = LlmPostProcessor.assertionSignatureForSession(template);
+                if (assertion instanceof org.evosuite.assertion.TemplateCodeAssertion
+                        || assertion instanceof org.evosuite.assertion.ExpectedExceptionAssertion) {
+                    String signature = LlmPostProcessor.assertionSignatureForSession(assertion);
                     Integer count = compileRemovedAssertions.get(signature);
                     compileRemovedAssertions.put(signature, count == null ? 1 : count + 1);
                 }

@@ -21,6 +21,8 @@ package org.evosuite.llm.postprocess;
 
 import org.evosuite.Properties;
 import org.evosuite.assertion.CompleteAssertionGenerator;
+import org.evosuite.assertion.Assertion;
+import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.llm.LlmBudgetExceededException;
 import org.evosuite.llm.LlmCallFailedException;
@@ -427,7 +429,7 @@ final class LlmTestPostProcessor {
 
     void recordAppliedAssertionLifecycle(
             LlmPostProcessingResponse response,
-            List<TemplateCodeAssertion> appliedAssertions,
+            List<? extends Assertion> appliedAssertions,
             int testIndex,
             MinimizationResult minimizationResult) {
         recordAppliedAssertionLifecycle(response, appliedAssertions, Collections.<String, String>emptyMap(),
@@ -436,7 +438,7 @@ final class LlmTestPostProcessor {
 
     void recordAppliedAssertionLifecycle(
             LlmPostProcessingResponse response,
-            List<TemplateCodeAssertion> appliedAssertions,
+            List<? extends Assertion> appliedAssertions,
             Map<String, String> cutExecutionOutcomes,
             int testIndex,
             MinimizationResult minimizationResult) {
@@ -445,8 +447,9 @@ final class LlmTestPostProcessor {
         }
         Map<String, AssertionProposal> proposals = LlmPostProcessingResponse.proposalsById(response);
         List<LlmPostProcessor.AppliedAssertionTrace> traces = phaseContext.session().appliedAssertions;
-        for (TemplateCodeAssertion assertion : appliedAssertions) {
-            AssertionProposal proposal = proposals.get(assertion.getAssertionId());
+        for (Assertion assertion : appliedAssertions) {
+            String assertionId = assertionIdOf(assertion);
+            AssertionProposal proposal = assertionId == null ? null : proposals.get(assertionId);
             if (proposal == null) {
                 continue;
             }
@@ -457,6 +460,16 @@ final class LlmTestPostProcessor {
                     LlmPostProcessor.assertionSignatureForSession(assertion),
                     testIndex, minimizationResult, cutExecutionOutcome));
         }
+    }
+
+    private static String assertionIdOf(Assertion assertion) {
+        if (assertion instanceof TemplateCodeAssertion) {
+            return ((TemplateCodeAssertion) assertion).getAssertionId();
+        }
+        if (assertion instanceof ExpectedExceptionAssertion) {
+            return ((ExpectedExceptionAssertion) assertion).getAssertionId();
+        }
+        return null;
     }
 
     private static String cutExecutionOutcomeFor(Map<String, String> cutExecutionOutcomes,

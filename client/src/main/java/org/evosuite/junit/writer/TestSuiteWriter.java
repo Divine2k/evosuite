@@ -338,13 +338,20 @@ public class TestSuiteWriter implements Opcodes {
         }
     }
 
+    private static boolean shouldPreserveIntendedExceptionOracle() {
+        return Properties.ORACLE_MODE == Properties.OracleMode.INTENDED
+                && Properties.EXCEPTION_ORACLE_ENABLED;
+    }
+
     private void removeAssertionsAfterException(List<ExecutionResult> results) {
+        if (shouldPreserveIntendedExceptionOracle()) {
+            return;
+        }
         for (ExecutionResult result : results) {
             if (result.noThrownExceptions()) {
                 continue;
             }
             int exceptionPosition = result.getFirstPositionOfThrownException();
-            // TODO: Not clear how that can happen...
             if (result.test.size() > exceptionPosition) {
                 result.test.getStatement(exceptionPosition).removeAssertions();
             }
@@ -863,7 +870,12 @@ public class TestSuiteWriter implements Opcodes {
 
         Integer pos = result.getFirstPositionOfThrownException();
         if (pos != null) {
-            if (result.getExceptionThrownAtPosition(pos) instanceof CodeUnderTestException) {
+            if (shouldPreserveIntendedExceptionOracle()) {
+                if (result.getExceptionThrownAtPosition(pos) instanceof CodeUnderTestException
+                        && !test.hasAssertions()) {
+                    test.chop(pos);
+                }
+            } else if (result.getExceptionThrownAtPosition(pos) instanceof CodeUnderTestException) {
                 test.chop(pos);
             } else {
                 test.chop(pos + 1);

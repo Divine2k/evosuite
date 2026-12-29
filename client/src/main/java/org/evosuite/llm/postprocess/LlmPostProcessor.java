@@ -24,6 +24,8 @@ import org.evosuite.Properties;
 import org.evosuite.assertion.Assertion;
 import org.evosuite.assertion.AssertionGenerator;
 import org.evosuite.assertion.CompleteAssertionGenerator;
+import org.evosuite.assertion.Assertion;
+import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.llm.LlmFeature;
 import org.evosuite.llm.LlmRunFeatures;
@@ -313,11 +315,22 @@ public class LlmPostProcessor {
         }
     }
 
-    static String assertionSignatureForSession(TemplateCodeAssertion assertion) {
-        return String.valueOf(assertion.getAssertionId()) + '\u001f'
-                + String.valueOf(assertion.getKind()) + '\u001f'
-                + assertion.render(null) + '\u001f'
-                + String.valueOf(assertion.getPurpose());
+    static String assertionSignatureForSession(Assertion assertion) {
+        if (assertion instanceof TemplateCodeAssertion) {
+            TemplateCodeAssertion template = (TemplateCodeAssertion) assertion;
+            return String.valueOf(template.getAssertionId()) + '\u001f'
+                    + String.valueOf(template.getKind()) + '\u001f'
+                    + template.render(null) + '\u001f'
+                    + String.valueOf(template.getPurpose());
+        }
+        if (assertion instanceof ExpectedExceptionAssertion) {
+            ExpectedExceptionAssertion expectedException = (ExpectedExceptionAssertion) assertion;
+            return String.valueOf(expectedException.getAssertionId()) + '\u001f'
+                    + LlmPostProcessingResponse.AssertionKind.EXPECT_EXCEPTION.name() + '\u001f'
+                    + expectedException.getCode() + '\u001f'
+                    + String.valueOf(expectedException.getPurpose());
+        }
+        return String.valueOf(assertion);
     }
 
     static int remainingItems(List<WorkItem> workItems, int startIndex) {

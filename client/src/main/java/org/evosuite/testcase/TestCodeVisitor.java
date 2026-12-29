@@ -121,6 +121,19 @@ public class TestCodeVisitor extends TestVisitor {
     private Function<VariableReference, String> nameResolver = null;
     private boolean emitAssertions = true;
     private Boolean assertionsEnabledOverride = null;
+    private Boolean suppressAutomaticExceptionWrappingOverride = null;
+
+    public void setSuppressAutomaticExceptionWrapping(boolean suppress) {
+        this.suppressAutomaticExceptionWrappingOverride = suppress;
+    }
+
+    private boolean shouldSuppressAutomaticExceptionWrapping() {
+        if (suppressAutomaticExceptionWrappingOverride != null) {
+            return suppressAutomaticExceptionWrappingOverride;
+        }
+        return Properties.ORACLE_MODE == Properties.OracleMode.INTENDED
+                && Properties.EXCEPTION_ORACLE_ENABLED;
+    }
 
     /**
      * Enables or disables assertion emission while still allowing the visitor to
@@ -224,6 +237,9 @@ public class TestCodeVisitor extends TestVisitor {
      * Returns the exception recorded for a specific statement.
      */
     protected Throwable getException(Statement statement) {
+        if (shouldSuppressAutomaticExceptionWrapping() || findExpectedExceptionAssertion(statement) != null) {
+            return null;
+        }
         return exceptions.getOrDefault(statement.getPosition(), null);
     }
 
@@ -1643,6 +1659,8 @@ public class TestCodeVisitor extends TestVisitor {
             visitContainsAssertion((ContainsAssertion) assertion);
         } else if (assertion instanceof TemplateCodeAssertion) {
             testCode.append(((TemplateCodeAssertion) assertion).render(this));
+        } else if (assertion instanceof ExpectedExceptionAssertion) {
+            testCode.append(assertion.getCode());
         } else {
             throw new RuntimeException("Unknown assertion type: " + assertion);
         }
@@ -1654,19 +1672,20 @@ public class TestCodeVisitor extends TestVisitor {
         }
         boolean assertionAdded = emitDeferredAssertionsForPosition(statement.getPosition());
         if (getException(statement) != null) {
-            // Assumption: The statement that throws an exception is the last statement of a test.
             VariableReference returnValue = statement.getReturnValue();
             for (Assertion assertion : statement.getAssertions()) {
+                if (assertion == null || assertion instanceof ExpectedExceptionAssertion) {
+                    continue;
+                }
                 canonicalizeAssertionSource(statement, assertion);
-                if (assertion != null
-                        && !isInCatchTemplateAssertion(assertion)
+                if (!isInCatchTemplateAssertion(assertion)
                         && !assertion.getReferencedVariables().contains(returnValue)) {
                     assertionAdded |= emitOrDeferAssertion(assertion, statement.getPosition());
                 }
             }
         } else {
             for (Assertion assertion : statement.getAssertions()) {
-                if (assertion != null) {
+                if (assertion != null && !(assertion instanceof ExpectedExceptionAssertion)) {
                     canonicalizeAssertionSource(statement, assertion);
                     assertionAdded |= emitOrDeferAssertion(assertion, statement.getPosition());
                 }
@@ -2347,7 +2366,10 @@ public class TestCodeVisitor extends TestVisitor {
         String result = "";
         VariableReference retval = statement.getReturnValue();
         GenericMethod method = statement.getMethod();
-        Throwable exception = getException(statement);
+        ExpectedExceptionAssertion expectedException = emitAssertions
+                ? findExpectedExceptionAssertion(statement)
+                : null;
+        Throwable exception = expectedException != null ? null : getException(statement);
         List<VariableReference> parameters = statement.getParameterReferences();
         if (!this.methodNames.containsKey(retval) && VariableNameStrategyFactory.gatherInformation()) {
             this.methodNames.put(retval, method.getName());
@@ -2357,8 +2379,6 @@ public class TestCodeVisitor extends TestVisitor {
             recordArgumentNames(parameters, (List<String>) statement.obtainParameterNameListInOrder());
         }
         String declarationVarName = getDeclarationVariableName(retval);
-        // An instantiated GenericMethod may have no unresolved type parameters left, while the
-        // underlying Java invocation is still generic and subject to raw-invocation erasure.
         boolean isGenericMethod = method.hasTypeParameters()
                 || method.getMethod().getTypeParameters().length > 0;
         String declarationTypeName = declarationTypeName(retval, statement);
@@ -2369,11 +2389,16 @@ public class TestCodeVisitor extends TestVisitor {
         boolean referenced = test != null && (test.hasReferences(retval)
                 || assertionReferencesReturnValue(statement, retval)
                 || assertionReferencesReturnValueInTest(retval));
-        boolean unused = !assertionsEnabledForRendering() ? exception != null : !referenced;
+        boolean unused = (!assertionsEnabledForRendering() && expectedException == null)
+                ? exception != null
+                : !referenced;
 
         if (!retval.isVoid() && retval.getAdditionalVariableReference() == null
                 && !unused) {
-            if (exception != null) {
+            if (expectedException != null) {
+                result += declarationTypeName + " " + declarationVarName
+                        + " = " + retval.getDefaultValueString() + ";" + NEWLINE;
+            } else if (exception != null) {
                 if (!lastStatement || statement.hasAssertions()) {
                     result += declarationTypeName + " " + declarationVarName
                             + " = " + retval.getDefaultValueString() + ";" + NEWLINE;
@@ -2432,7 +2457,11 @@ public class TestCodeVisitor extends TestVisitor {
             invocation += declarationVarName + " = ";
         }
         invocation += calleeStr + "." + method.getName() + "(" + parameterString + ");";
-        result += wrapThrowing(statement, exception, invocation);
+        if (expectedException != null) {
+            result += wrapExpectedException(statement, expectedException, invocation, false);
+        } else {
+            result += wrapThrowing(statement, exception, invocation);
+        }
 
         testCode.append(result + NEWLINE);
         addAssertions(statement);
@@ -2573,14 +2602,27 @@ public class TestCodeVisitor extends TestVisitor {
     }
 
     private String chooseFreshCatchVariableName() {
+        return chooseFreshLocalVariableName("e", "", null);
+    }
+
+    private String chooseFreshCatchVariableName(String extraCode) {
+        return chooseFreshLocalVariableName("e", extraCode, null);
+    }
+
+    private String chooseFreshLocalVariableName(String baseName, String extraCode, String excludedName) {
         Set<String> usedNames = new HashSet<>(declarationVariableNames.values());
         usedNames.addAll(argumentNames.values());
         usedNames.addAll(methodNames.values());
+        if (excludedName != null) {
+            usedNames.add(excludedName);
+        }
         String codeSoFar = testCode.toString();
-        String candidate = "e";
+        String candidate = baseName;
         int suffix = 1;
-        while (usedNames.contains(candidate) || containsIdentifierOutsideLiteralsAndComments(codeSoFar, candidate)) {
-            candidate = "e" + suffix++;
+        while (usedNames.contains(candidate)
+                || containsIdentifierOutsideLiteralsAndComments(codeSoFar, candidate)
+                || containsIdentifierOutsideLiteralsAndComments(extraCode, candidate)) {
+            candidate = baseName + suffix++;
         }
         return candidate;
     }
@@ -2844,7 +2886,10 @@ public class TestCodeVisitor extends TestVisitor {
         Constructor<?> rawConstructor = constructor.getConstructor();
         VariableReference retval = statement.getReturnValue();
         String declarationVarName = getDeclarationVariableName(retval);
-        Throwable exception = getException(statement);
+        ExpectedExceptionAssertion expectedException = emitAssertions
+                ? findExpectedExceptionAssertion(statement)
+                : null;
+        Throwable exception = expectedException != null ? null : getException(statement);
         boolean isGenericConstructor = constructor.hasTypeParameters();
         boolean isNonStaticMemberClass = rawConstructor.getDeclaringClass().isMemberClass()
                 && !constructor.isStatic()
@@ -2876,12 +2921,16 @@ public class TestCodeVisitor extends TestVisitor {
         // In the non-try path, the prefix must attach to whichever line actually
         // introduces the retval: the direct "new" call for accessible ctors, or
         // the final reflective newInstance() assignment for the fallback path.
+        boolean referenced = test != null && (test.hasReferences(retval)
+                || assertionReferencesReturnValue(statement, retval)
+                || assertionReferencesReturnValueInTest(retval));
+        boolean predeclareForTry = expectedException != null
+                ? referenced
+                : shouldUseTryCatch(exception, statement.isDeclaredException(exception));
         String declarationPrefix;
-        if (shouldUseTryCatch(exception, statement.isDeclaredException(exception))) {
+        if (predeclareForTry) {
             String className = constructorTypeName;
 
-            // FIXXME: Workaround for primitives:
-            // But really, this can't really add any coverage, so we shouldn't be printing this in the first place!
             if (retval.isPrimitive()) {
                 className = retval.getGenericClass().getUnboxedType().getSimpleName();
             }
@@ -2931,7 +2980,11 @@ public class TestCodeVisitor extends TestVisitor {
                     + " = (" + constructorTypeName + ") "
                     + constructorVarName + ".newInstance(" + reflectiveParameterString + ");";
         }
-        result += wrapThrowing(statement, exception, invocation);
+        if (expectedException != null) {
+            result += wrapExpectedException(statement, expectedException, invocation, !constructorAccessible);
+        } else {
+            result += wrapThrowing(statement, exception, invocation);
+        }
 
         testCode.append(result + NEWLINE);
         addAssertions(statement);
@@ -2990,6 +3043,172 @@ public class TestCodeVisitor extends TestVisitor {
             return "Class.forName(\"" + classLiteral.getName() + "\")";
         }
         return getClassName(classLiteral) + ".class";
+    }
+
+    private static ExpectedExceptionAssertion findExpectedExceptionAssertion(Statement statement) {
+        if (statement == null) {
+            return null;
+        }
+        for (Assertion assertion : statement.getAssertions()) {
+            if (assertion instanceof ExpectedExceptionAssertion) {
+                return (ExpectedExceptionAssertion) assertion;
+            }
+        }
+        return null;
+    }
+
+    private String wrapExpectedException(AbstractStatement statement,
+                                         ExpectedExceptionAssertion expectedException,
+                                         String code,
+                                         boolean usesReflectiveInvocation) {
+        Class<?> exClass = resolveExpectedExceptionClass(expectedException.getExceptionType());
+        String renderedExceptionType = exClass != null
+                ? getClassName(exClass)
+                : expectedException.getExceptionType();
+        String catchVarName = chooseFreshCatchVariableName(code);
+        boolean unwrapReflectiveCause = usesReflectiveInvocation
+                && exClass != InvocationTargetException.class
+                && !InvocationTargetException.class.getCanonicalName()
+                        .equals(expectedException.getExceptionType());
+        boolean directCatch = !unwrapReflectiveCause
+                && isDirectlyCatchable(statement, exClass, usesReflectiveInvocation);
+        boolean failAfterCatch = !unwrapReflectiveCause
+                && (exClass == null
+                || exClass.isAssignableFrom(AssertionError.class)
+                || AssertionError.class.isAssignableFrom(exClass));
+        String catchType;
+        if (unwrapReflectiveCause) {
+            catchType = getClassName(InvocationTargetException.class);
+        } else if (directCatch) {
+            catchType = renderedExceptionType;
+        } else {
+            catchType = getClassName(Throwable.class);
+        }
+
+        String failStmt = "fail(\"Expecting exception: "
+                + StringEscapeUtils.escapeJava(renderedExceptionType) + "\");";
+        if (isTestUnstable()) {
+            failStmt = "// " + failStmt + getUnstableTestComment();
+        }
+        String thrownFlagVar = failAfterCatch
+                ? chooseFreshLocalVariableName("threw", code, catchVarName)
+                : null;
+
+        StringBuilder result = new StringBuilder();
+        if (expectedException.hasComment()) {
+            result.append(expectedException.getComment().trim()).append(NEWLINE);
+        }
+        if (failAfterCatch) {
+            result.append("boolean ").append(thrownFlagVar).append(" = false;").append(NEWLINE);
+        }
+        result.append("try {").append(NEWLINE);
+        result.append("    ").append(code.replace(NEWLINE, NEWLINE + "    ")).append(NEWLINE);
+        if (!failAfterCatch) {
+            result.append("    ").append(failStmt).append(NEWLINE);
+        }
+        result.append("} catch (").append(catchType).append(" ").append(catchVarName)
+                .append(") {").append(NEWLINE);
+        String messageTargetVar = catchVarName;
+        if (unwrapReflectiveCause) {
+            String causeVarName = chooseFreshLocalVariableName("cause", code, catchVarName);
+            result.append("    ").append(getClassName(Throwable.class)).append(" ")
+                    .append(causeVarName).append(" = ").append(catchVarName).append(".getCause();")
+                    .append(NEWLINE);
+            result.append("    if (!(").append(causeVarName).append(" instanceof ")
+                    .append(renderedExceptionType).append(")) {").append(NEWLINE);
+            result.append("        throw ").append(causeVarName).append(" != null ? ")
+                    .append(causeVarName).append(" : ").append(catchVarName).append(";").append(NEWLINE);
+            result.append("    }").append(NEWLINE);
+            messageTargetVar = causeVarName;
+        } else if (!directCatch) {
+            result.append("    if (!(").append(catchVarName).append(" instanceof ")
+                    .append(renderedExceptionType).append(")) {").append(NEWLINE);
+            result.append("        throw ").append(catchVarName).append(";").append(NEWLINE);
+            result.append("    }").append(NEWLINE);
+        }
+        if (failAfterCatch) {
+            result.append("    ").append(thrownFlagVar).append(" = true;").append(NEWLINE);
+        }
+        String expectedMessage = expectedException.getExpectedMessage();
+        if (expectedMessage != null && !expectedMessage.isEmpty()) {
+            String messageStmt = "assertTrue(" + messageTargetVar + ".getMessage() != null && "
+                    + messageTargetVar + ".getMessage().contains(\""
+                    + StringEscapeUtils.escapeJava(expectedMessage) + "\"));";
+            if (isTestUnstable()) {
+                messageStmt = "// " + messageStmt + getUnstableTestComment();
+            }
+            result.append("    ").append(messageStmt).append(NEWLINE);
+        }
+        result.append("}").append(NEWLINE);
+        if (failAfterCatch) {
+            result.append("if (!").append(thrownFlagVar).append(") {").append(NEWLINE);
+            result.append("    ").append(failStmt).append(NEWLINE);
+            result.append("}").append(NEWLINE);
+        }
+        return result.toString();
+    }
+
+    private static Class<?> resolveExpectedExceptionClass(String canonicalName) {
+        if (canonicalName == null || canonicalName.trim().isEmpty()) {
+            return null;
+        }
+        String trimmed = canonicalName.trim();
+        ClassLoader[] loaders = new ClassLoader[]{
+                TestGenerationContext.getInstance().getClassLoaderForSUT(),
+                Thread.currentThread().getContextClassLoader(),
+                TestCodeVisitor.class.getClassLoader()
+        };
+        for (ClassLoader loader : loaders) {
+            if (loader == null) {
+                continue;
+            }
+            Class<?> resolved = loadClassByCanonicalName(trimmed, loader);
+            if (resolved != null && Throwable.class.isAssignableFrom(resolved)) {
+                return resolved;
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> loadClassByCanonicalName(String canonicalName, ClassLoader loader) {
+        String candidate = canonicalName;
+        while (true) {
+            try {
+                return Class.forName(candidate, false, loader);
+            } catch (ClassNotFoundException | LinkageError ignored) {
+                int lastDot = candidate.lastIndexOf('.');
+                if (lastDot < 0) {
+                    return null;
+                }
+                candidate = candidate.substring(0, lastDot) + '$' + candidate.substring(lastDot + 1);
+            }
+        }
+    }
+
+    private static boolean isDirectlyCatchable(AbstractStatement statement,
+                                               Class<?> exClass,
+                                               boolean usesReflectiveInvocation) {
+        if (usesReflectiveInvocation) {
+            return exClass == InvocationTargetException.class;
+        }
+        if (exClass == null) {
+            return true;
+        }
+        if (exClass == Throwable.class
+                || exClass == Exception.class
+                || RuntimeException.class.isAssignableFrom(exClass)
+                || Error.class.isAssignableFrom(exClass)) {
+            return true;
+        }
+        if (statement == null) {
+            return false;
+        }
+        for (Class<?> declared : statement.getDeclaredExceptions()) {
+            if (declared != null && (declared.isAssignableFrom(exClass) || exClass.isAssignableFrom(declared))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
