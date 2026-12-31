@@ -442,6 +442,15 @@ public final class ExecutableSnippetEngine {
         return isForbiddenSourceFqn(source);
     }
 
+    public void compileAssertion(String assertionCode,
+                                 Map<String, Type> variableTypes,
+                                 long compileTimeoutMs) {
+        if (containsForbiddenSourceFqn(assertionCode)) {
+            throw new SnippetCompilationException("Assertion references a forbidden internal JDK type", false);
+        }
+        compileAssertionSnippet(assertionCode, variableTypes, Collections.emptyMap(), compileTimeoutMs);
+    }
+
     public boolean evaluateAssertion(String assertionCode,
                                      Map<String, Type> variableTypes,
                                      Map<String, Object> variableValues,
@@ -451,20 +460,8 @@ public final class ExecutableSnippetEngine {
             return false;
         }
         try {
-            Map<String, Binding> bindings = toBindings(variableTypes, variableValues);
-            ClassLoader parentLoader = resolveSnippetParentClassLoader();
-            String cacheKey = "ASSERT|" + classLoaderKey(parentLoader) + "|"
-                    + assertionCode + "|" + signature(bindings);
-            CompiledSnippet snippet = cache.get(cacheKey);
-            if (snippet == null) {
-                CompiledSnippet compiled = compileSnippet(cacheKey,
-                        buildAssertionClassSource(cacheKey, assertionCode, bindings),
-                        parentLoader,
-                        compileTimeoutMs,
-                        false);
-                CompiledSnippet existing = cache.putIfAbsent(cacheKey, compiled);
-                snippet = existing == null ? compiled : existing;
-            }
+            CompiledSnippet snippet = compileAssertionSnippet(
+                    assertionCode, variableTypes, variableValues, compileTimeoutMs);
             Map<String, Object> values = new LinkedHashMap<>(variableValues);
             Object result = evaluationTimeoutMs > 0
                     ? invokeWithTimeout(snippet, values, evaluationTimeoutMs)
@@ -479,6 +476,27 @@ public final class ExecutableSnippetEngine {
             }
             throw t;
         }
+    }
+
+    private CompiledSnippet compileAssertionSnippet(String assertionCode,
+                                                    Map<String, Type> variableTypes,
+                                                    Map<String, Object> variableValues,
+                                                    long compileTimeoutMs) {
+        Map<String, Binding> bindings = toBindings(variableTypes, variableValues);
+        ClassLoader parentLoader = resolveSnippetParentClassLoader();
+        String cacheKey = "ASSERT|" + classLoaderKey(parentLoader) + "|"
+                + assertionCode + "|" + signature(bindings);
+        CompiledSnippet snippet = cache.get(cacheKey);
+        if (snippet == null) {
+            CompiledSnippet compiled = compileSnippet(cacheKey,
+                    buildAssertionClassSource(cacheKey, assertionCode, bindings),
+                    parentLoader,
+                    compileTimeoutMs,
+                    false);
+            CompiledSnippet existing = cache.putIfAbsent(cacheKey, compiled);
+            snippet = existing == null ? compiled : existing;
+        }
+        return snippet;
     }
 
     private Object invokeWithTimeout(CompiledSnippet snippet, Map<String, Object> values,

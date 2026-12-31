@@ -24,17 +24,19 @@ import org.evosuite.Properties;
 import org.evosuite.assertion.Assertion;
 import org.evosuite.assertion.AssertionGenerator;
 import org.evosuite.assertion.CompleteAssertionGenerator;
-import org.evosuite.assertion.Assertion;
 import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
+import org.evosuite.dse.VMError;
 import org.evosuite.llm.LlmFeature;
 import org.evosuite.llm.LlmRunFeatures;
 import org.evosuite.llm.LlmService;
 import org.evosuite.llm.postprocess.LlmPostProcessingResponse.AssertionProposal;
 import org.evosuite.rmi.ClientServices;
+import org.evosuite.runtime.TooManyResourcesException;
 import org.evosuite.statistics.RuntimeVariable;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.TestChromosome;
+import org.evosuite.testcase.execution.EvosuiteError;
 import org.evosuite.testcase.execution.ExecutionResult;
 import org.evosuite.testcase.execution.Scope;
 import org.evosuite.testcase.execution.TestCaseExecutor;
@@ -45,9 +47,11 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -341,6 +345,10 @@ public class LlmPostProcessor {
     }
 
     boolean isAssertionEligible(TestChromosome chromosome) {
+        return isAssertionEligible(chromosome, PostProcessingOptions.fromProperties());
+    }
+
+    boolean isAssertionEligible(TestChromosome chromosome, PostProcessingOptions options) {
         if (chromosome == null || chromosome.getTestCase() == null || chromosome.getTestCase().size() == 0) {
             return false;
         }
@@ -351,7 +359,53 @@ public class LlmPostProcessor {
         if (result.hasTimeout() || result.hasTestException()) {
             return false;
         }
-        return result.noThrownExceptions();
+        if (result.noThrownExceptions()) {
+            return true;
+        }
+        PostProcessingOptions effectiveOptions = options == null
+                ? PostProcessingOptions.fromProperties()
+                : options;
+        if (effectiveOptions.oracleMode() != Properties.OracleMode.INTENDED
+                || !effectiveOptions.exceptionOracleEnabled()) {
+            return false;
+        }
+        Integer firstPosition = result.getFirstPositionOfThrownException();
+        if (firstPosition == null || firstPosition < 0
+                || firstPosition >= chromosome.getTestCase().size()) {
+            return false;
+        }
+        Throwable thrown = result.getExceptionThrownAtPosition(firstPosition);
+        return thrown != null && !isDisallowedInternalThrowable(thrown);
+    }
+
+    static boolean isDisallowedInternalThrowable(Throwable throwable) {
+        if (throwable == null) {
+            return true;
+        }
+        if (ExecutionResult.isTimeoutLike(throwable)
+                || ExecutionResult.isCodeUnderTestLike(throwable)) {
+            return true;
+        }
+        String className = throwable.getClass().getName();
+        if (throwable instanceof VirtualMachineError
+                || throwable instanceof LinkageError
+                || throwable instanceof ThreadDeath
+                || (className.startsWith("org.evosuite.")
+                && !className.startsWith("org.evosuite.runtime.mock."))) {
+            return true;
+        }
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        Throwable current = throwable;
+        while (current != null && seen.add(current)) {
+            if (current instanceof EvosuiteError
+                    || current instanceof VMError
+                    || current instanceof TooManyResourcesException
+                    || current instanceof TestCaseExecutor.TimeoutExceeded) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private ExecutionResult executionResultForEligibility(TestChromosome chromosome) {
@@ -388,6 +442,13 @@ public class LlmPostProcessor {
                                    LlmPostProcessingReferences references,
                                    Scope finalScope,
                                    PostProcessingOptions options);
+
+        default EvaluationOutcome compileOnly(AssertionProposal proposal,
+                                              TestCase validationTest,
+                                              LlmPostProcessingReferences references,
+                                              PostProcessingOptions options) {
+            return evaluate(proposal, validationTest, references, new Scope(), options);
+        }
     }
 
     interface ResourceGuard {

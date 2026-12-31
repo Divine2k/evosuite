@@ -32,6 +32,7 @@ class JUnitAnalyzerIntendedModeTest {
     private boolean originalScaffolding;
     private Properties.TestNamingStrategy originalNaming;
     private Properties.OracleMode originalOracleMode;
+    private boolean originalExceptionOracleEnabled;
 
     @BeforeEach
     void setUp() {
@@ -41,6 +42,8 @@ class JUnitAnalyzerIntendedModeTest {
         originalScaffolding = Properties.TEST_SCAFFOLDING;
         originalNaming = Properties.TEST_NAMING_STRATEGY;
         originalOracleMode = Properties.ORACLE_MODE;
+        originalExceptionOracleEnabled = Properties.EXCEPTION_ORACLE_ENABLED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
         JUnitCheckState.resetForPhase();
         TimeController.resetSingleton();
     }
@@ -54,6 +57,7 @@ class JUnitAnalyzerIntendedModeTest {
         Properties.TEST_SCAFFOLDING = originalScaffolding;
         Properties.TEST_NAMING_STRATEGY = originalNaming;
         Properties.ORACLE_MODE = originalOracleMode;
+        Properties.EXCEPTION_ORACLE_ENABLED = originalExceptionOracleEnabled;
         TimeController.resetSingleton();
     }
 
@@ -331,6 +335,127 @@ class JUnitAnalyzerIntendedModeTest {
                 () -> JUnitAnalyzer.analyzeOrderSensitivity(tests));
 
         assertTrue(changedInReverse.isOrderSensitive());
+    }
+
+    @Test
+    void exceptionOracleModeKeepsDeterministicSutExceptionOnAssertedTestAcrossRuns() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        TestCase extraExceptionTest = compilingTestCaseWithAssertion();
+        TestCase passingTest = compilingTestCaseWithAssertion();
+        Map<TestCase, JUnitAnalyzer.IntendedTestOutcome> baselines = new IdentityHashMap<>();
+
+        List<TestCase> single = new ArrayList<>();
+        single.add(extraExceptionTest);
+        assertEquals(0, runIntendedWith(single, baselines,
+                failureResult(1, new JUnitFailure(
+                        "bad state on Obj@1a2b3c", "java.lang.IllegalArgumentException", "test0", false, "trace"))));
+        assertEquals(1, single.size());
+        assertFalse(extraExceptionTest.isUnstable());
+
+        List<TestCase> suite = new ArrayList<>();
+        suite.add(extraExceptionTest);
+        suite.add(passingTest);
+        assertEquals(0, runIntendedWith(suite, baselines,
+                failureResult(2, new JUnitFailure(
+                        "bad state on Obj@99aabb", "java.lang.IllegalArgumentException", "test0", false, "trace"))));
+        assertEquals(2, suite.size());
+        assertFalse(extraExceptionTest.isUnstable());
+        assertFalse(passingTest.isUnstable());
+
+        Collections.reverse(suite);
+        assertEquals(0, runIntendedWith(suite, baselines,
+                failureResult(2, new JUnitFailure(
+                        "bad state on Obj@ccdd00", "java.lang.IllegalArgumentException", "test1", false, "trace"))));
+        assertEquals(2, suite.size());
+        assertFalse(extraExceptionTest.isUnstable());
+        assertFalse(passingTest.isUnstable());
+    }
+
+    @Test
+    void exceptionOracleModeMarksFlakySutExceptionUnstable() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        TestCase flipsToPass = compilingTestCaseWithAssertion();
+        TestCase flipsExceptionType = compilingTestCaseWithAssertion();
+        Map<TestCase, JUnitAnalyzer.IntendedTestOutcome> baselines = new IdentityHashMap<>();
+
+        List<TestCase> tests = new ArrayList<>();
+        tests.add(flipsToPass);
+        tests.add(flipsExceptionType);
+
+        assertEquals(0, runIntendedWith(tests, baselines,
+                failureResult(2,
+                        new JUnitFailure("boom", "java.lang.NullPointerException", "test0", false, "trace"),
+                        new JUnitFailure("bad arg", "java.lang.IllegalArgumentException", "test1", false, "trace"))));
+
+        int unstable = runIntendedWith(tests, baselines,
+                failureResult(2,
+                        new JUnitFailure("bad arg", "java.lang.IllegalStateException", "test1", false, "trace")));
+
+        assertEquals(2, unstable);
+        assertTrue(flipsToPass.isUnstable());
+        assertTrue(flipsExceptionType.isUnstable());
+    }
+
+    @Test
+    void exceptionOracleModeStillRemovesAssertionFreeThrowingTestsAndFatalOrEvosuiteCrashes() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        TestCase assertionFree = compilingTestCaseWithoutAssertion();
+        TestCase oomCrash = compilingTestCaseWithAssertion();
+        TestCase evosuiteCrash = compilingTestCaseWithAssertion();
+        TestCase sutFailure = compilingTestCaseWithAssertion();
+        TestCase mockedJdkFailure = compilingTestCaseWithAssertion();
+        Map<TestCase, JUnitAnalyzer.IntendedTestOutcome> baselines = new IdentityHashMap<>();
+
+        List<TestCase> tests = new ArrayList<>();
+        tests.add(assertionFree);
+        tests.add(oomCrash);
+        tests.add(evosuiteCrash);
+        tests.add(sutFailure);
+        tests.add(mockedJdkFailure);
+
+        JUnitResult result = failureResult(5,
+                new JUnitFailure("unexpected", "java.lang.IllegalArgumentException", "test0", false, "trace"),
+                new JUnitFailure("heap", "java.lang.OutOfMemoryError", "test1", false, "trace"),
+                new JUnitFailure("internal", "org.evosuite.testcase.execution.EvosuiteError", "test2", false, "trace"),
+                new JUnitFailure("wrong ex", "java.lang.NullPointerException", "test3", false, "trace"),
+                new JUnitFailure("mocked jdk", "org.evosuite.runtime.mock.java.lang.MockIllegalArgumentException",
+                        "test4", false, "trace"));
+
+        int unstable = runIntendedWith(tests, baselines, result);
+
+        assertEquals(3, unstable);
+        assertEquals(2, tests.size());
+        assertSame(sutFailure, tests.get(0));
+        assertFalse(sutFailure.isUnstable());
+        assertSame(mockedJdkFailure, tests.get(1));
+        assertFalse(mockedJdkFailure.isUnstable());
+    }
+
+    @Test
+    void orderSensitivityInIntendedExceptionModeTreatsDeterministicSutExceptionAsOrderIndependent() throws Exception {
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        List<TestCase> tests = new ArrayList<>();
+        tests.add(compilingTestCaseWithAssertion());
+        tests.add(compilingTestCaseWithAssertion());
+
+        final int[] call = {0};
+        JUnitAnalyzer.OrderSensitivityAnalysis deterministic = withMockedRunnerObject(
+                () -> call[0]++ == 0
+                        ? failureResult(2, new JUnitFailure("bad Obj@11aa", "java.lang.IllegalArgumentException",
+                                "test0", false, "trace"))
+                        : failureResult(2, new JUnitFailure("bad Obj@22bb", "java.lang.IllegalArgumentException",
+                                "test1", false, "trace")),
+                () -> JUnitAnalyzer.analyzeOrderSensitivity(tests));
+
+        assertFalse(deterministic.isOrderSensitive());
+        assertEquals(
+                Collections.singleton("test#0:EXCEPTION_FAILURE(java.lang.IllegalArgumentException: bad Obj@<hash>)"),
+                deterministic.getForwardFailures());
+        assertEquals(deterministic.getForwardFailures(), deterministic.getReverseFailures());
     }
 
     private static TestCase compilingTestCaseWithoutAssertion() throws Exception {

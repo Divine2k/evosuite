@@ -182,18 +182,24 @@ public abstract class JUnitAnalyzer {
     }
 
     public static final class IntendedTestOutcome {
+        private enum FailureKind {
+            NONE,
+            ASSERTION_FAILURE,
+            EXCEPTION_FAILURE
+        }
+
         private static final Pattern IDENTITY_HASH_PATTERN =
                 Pattern.compile("(?<=[A-Za-z0-9_$;])@[0-9a-f]{1,8}(?![A-Za-z0-9_$.])");
-        private static final IntendedTestOutcome PASSED = new IntendedTestOutcome(false, "", "");
+        private static final IntendedTestOutcome PASSED = new IntendedTestOutcome(FailureKind.NONE, "", "");
 
-        private final boolean assertionFailure;
+        private final FailureKind failureKind;
         private final String exceptionClassName;
         private final String normalizedMessage;
 
-        private IntendedTestOutcome(boolean assertionFailure,
+        private IntendedTestOutcome(FailureKind failureKind,
                                     String exceptionClassName,
                                     String normalizedMessage) {
-            this.assertionFailure = assertionFailure;
+            this.failureKind = failureKind;
             this.exceptionClassName = exceptionClassName == null ? "" : exceptionClassName;
             this.normalizedMessage = normalizedMessage == null ? "" : normalizedMessage;
         }
@@ -203,15 +209,27 @@ public abstract class JUnitAnalyzer {
         }
 
         public static IntendedTestOutcome assertionFailure(JUnitFailure failure) {
+            return createFailure(FailureKind.ASSERTION_FAILURE, failure);
+        }
+
+        public static IntendedTestOutcome exceptionFailure(JUnitFailure failure) {
+            return createFailure(FailureKind.EXCEPTION_FAILURE, failure);
+        }
+
+        private static IntendedTestOutcome createFailure(FailureKind kind, JUnitFailure failure) {
             String exceptionClass = failure == null || failure.getExceptionClassName() == null
                     ? "" : failure.getExceptionClassName();
             String message = failure == null || failure.getMessage() == null
                     ? "" : IDENTITY_HASH_PATTERN.matcher(failure.getMessage()).replaceAll("@<hash>");
-            return new IntendedTestOutcome(true, exceptionClass, message);
+            return new IntendedTestOutcome(kind, exceptionClass, message);
         }
 
         public boolean isAssertionFailure() {
-            return assertionFailure;
+            return failureKind == FailureKind.ASSERTION_FAILURE;
+        }
+
+        public boolean isExceptionFailure() {
+            return failureKind == FailureKind.EXCEPTION_FAILURE;
         }
 
         @Override
@@ -223,22 +241,22 @@ public abstract class JUnitAnalyzer {
                 return false;
             }
             IntendedTestOutcome other = (IntendedTestOutcome) obj;
-            return assertionFailure == other.assertionFailure
+            return failureKind == other.failureKind
                     && exceptionClassName.equals(other.exceptionClassName)
                     && normalizedMessage.equals(other.normalizedMessage);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(assertionFailure, exceptionClassName, normalizedMessage);
+            return Objects.hash(failureKind, exceptionClassName, normalizedMessage);
         }
 
         @Override
         public String toString() {
-            if (!assertionFailure) {
+            if (failureKind == FailureKind.NONE) {
                 return "PASS";
             }
-            return "ASSERTION_FAILURE(" + exceptionClassName + ": " + normalizedMessage + ")";
+            return failureKind.name() + "(" + exceptionClassName + ": " + normalizedMessage + ")";
         }
     }
 
@@ -370,6 +388,14 @@ public abstract class JUnitAnalyzer {
                         continue;
                     }
                     if (!failure.isAssertionError()) {
+                        if (Properties.EXCEPTION_ORACLE_ENABLED
+                                && failingTest.hasAssertions()
+                                && !isDisallowedCrashInIntendedExceptionMode(failure, testClasses)) {
+                            if (!failingTest.isUnstable() && !assertionFailures.containsKey(failingTest)) {
+                                assertionFailures.put(failingTest, IntendedTestOutcome.exceptionFailure(failure));
+                            }
+                            continue;
+                        }
                         logger.warn("Removing crashing test named {} -> {}: {}",
                                 testName, failure.getExceptionClassName(), failure.getMessage());
                         boolean alreadyUnstable = failingTest.isUnstable();
@@ -443,6 +469,62 @@ public abstract class JUnitAnalyzer {
         @Override
         void notDeleted(File dir, Exception e) {
             logger.warn("Cannot delete tmp dir: " + dir.getName(), e);
+        }
+
+        private static boolean isDisallowedCrashInIntendedExceptionMode(JUnitFailure failure,
+                                                                        Class<?>[] testClasses) {
+            if (failure == null) {
+                return true;
+            }
+            String cls = failure.getExceptionClassName();
+            if (cls == null || cls.trim().isEmpty()) {
+                return true;
+            }
+            if (cls.startsWith("org.evosuite.")
+                    && !cls.startsWith("org.evosuite.runtime.mock.")) {
+                return true;
+            }
+            if ("java.lang.ThreadDeath".equals(cls)
+                    || "java.lang.VirtualMachineError".equals(cls)
+                    || "java.lang.OutOfMemoryError".equals(cls)
+                    || "java.lang.StackOverflowError".equals(cls)
+                    || "java.lang.InternalError".equals(cls)
+                    || "java.lang.UnknownError".equals(cls)
+                    || "java.lang.LinkageError".equals(cls)
+                    || "java.lang.NoClassDefFoundError".equals(cls)
+                    || "java.lang.ClassFormatError".equals(cls)
+                    || "java.lang.NoSuchMethodError".equals(cls)
+                    || "java.lang.NoSuchFieldError".equals(cls)
+                    || "java.lang.AbstractMethodError".equals(cls)
+                    || "java.lang.IncompatibleClassChangeError".equals(cls)
+                    || "java.lang.UnsatisfiedLinkError".equals(cls)
+                    || "java.lang.VerifyError".equals(cls)
+                    || "java.lang.BootstrapMethodError".equals(cls)
+                    || "java.lang.ExceptionInInitializerError".equals(cls)) {
+                return true;
+            }
+            ClassLoader runnerLoader = testClasses != null && testClasses.length > 0 && testClasses[0] != null
+                    ? testClasses[0].getClassLoader()
+                    : null;
+            ClassLoader[] loaders = new ClassLoader[]{
+                    runnerLoader,
+                    TestGenerationContext.getInstance().getClassLoaderForSUT(),
+                    JUnitAnalyzer.class.getClassLoader()
+            };
+            for (ClassLoader loader : loaders) {
+                if (loader == null) {
+                    continue;
+                }
+                try {
+                    Class<?> loaded = Class.forName(cls, false, loader);
+                    return VirtualMachineError.class.isAssignableFrom(loaded)
+                            || LinkageError.class.isAssignableFrom(loaded)
+                            || ThreadDeath.class.isAssignableFrom(loaded);
+                } catch (ClassNotFoundException | LinkageError ignored) {
+                    continue;
+                }
+            }
+            return false;
         }
     }
 
@@ -942,7 +1024,9 @@ public abstract class JUnitAnalyzer {
                         int canonicalIndex = reversed ? (tests.size() - 1 - index) : index;
                         String outcome = failure.isAssertionError()
                                 ? IntendedTestOutcome.assertionFailure(failure).toString()
-                                : String.valueOf(failure.getExceptionClassName());
+                                : (Properties.EXCEPTION_ORACLE_ENABLED
+                                        ? IntendedTestOutcome.exceptionFailure(failure).toString()
+                                        : String.valueOf(failure.getExceptionClassName()));
                         failures.add("test#" + canonicalIndex + ":" + outcome);
                     } else {
                         failures.add(testName);

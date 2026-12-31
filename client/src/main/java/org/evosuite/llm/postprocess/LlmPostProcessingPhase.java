@@ -105,7 +105,7 @@ final class LlmPostProcessingPhase {
                 skipRemaining(metrics, workItems, workIndex);
                 break;
             }
-            boolean assertionEligible = processor.isAssertionEligible(chromosome);
+            boolean assertionEligible = processor.isAssertionEligible(chromosome, options);
             if (test.size() == 0 && !options.features().testNames()) {
                 metrics.add(PostProcessingCounter.SKIPPED_TESTS, 1);
                 continue;

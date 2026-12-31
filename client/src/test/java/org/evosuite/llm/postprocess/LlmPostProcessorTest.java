@@ -22,6 +22,7 @@ package org.evosuite.llm.postprocess;
 import org.evosuite.Properties;
 import org.evosuite.assertion.Assertion;
 import org.evosuite.assertion.CompleteAssertionGenerator;
+import org.evosuite.assertion.ExpectedExceptionAssertion;
 import org.evosuite.assertion.PrimitiveAssertion;
 import org.evosuite.assertion.TemplateCodeAssertion;
 import org.evosuite.llm.LlmBudgetCoordinator;
@@ -38,14 +39,20 @@ import org.evosuite.llm.mock.MockChatLanguageModel;
 import org.evosuite.rmi.ClientServices;
 import org.evosuite.rmi.service.ClientNodeImpl;
 import org.evosuite.rmi.service.DummyClientNodeImpl;
+import org.evosuite.runtime.TooManyResourcesException;
+import org.evosuite.runtime.mock.java.lang.MockIllegalArgumentException;
 import org.evosuite.statistics.RuntimeVariable;
 import org.evosuite.testcase.DefaultTestCase;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.TestChromosome;
 import org.evosuite.testcase.TestPresentationMetadata;
+import org.evosuite.testcase.execution.CodeUnderTestException;
+import org.evosuite.testcase.execution.EvosuiteError;
 import org.evosuite.testcase.execution.ExecutionResult;
 import org.evosuite.testcase.execution.Scope;
+import org.evosuite.testcase.execution.TestCaseExecutor;
 import org.evosuite.testcase.statements.ConstructorStatement;
+import org.evosuite.testcase.statements.MethodStatement;
 import org.evosuite.testcase.statements.UninterpretedStatement;
 import org.evosuite.testcase.statements.numeric.IntPrimitiveStatement;
 import org.evosuite.testcase.TestFitnessFunction;
@@ -55,12 +62,15 @@ import org.evosuite.testsuite.MinimizationStatus;
 import org.evosuite.testsuite.MinimizationStopCause;
 import org.evosuite.testsuite.TestSuiteChromosome;
 import org.evosuite.utils.generic.GenericConstructor;
+import org.evosuite.utils.generic.GenericMethod;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -2070,6 +2080,208 @@ class LlmPostProcessorTest {
         OracleContext voidExceptionContext = OracleContext.from(
                 voidOnlyTest, voidExecution, Collections.emptyList(), intendedExceptionOptions);
         assertTrue(LlmTestPostProcessor.hasAssertionOpportunity(voidExceptionContext, intendedExceptionOptions));
+    }
+
+    public static class ExceptionEligibilityFixture {
+        public ExceptionEligibilityFixture() {
+        }
+
+        public String evaluate(int value) {
+            return String.valueOf(value);
+        }
+
+        public int afterCall() {
+            return 1;
+        }
+    }
+
+    private static DefaultTestCase exceptionFixtureTest() throws Exception {
+        DefaultTestCase test = new DefaultTestCase();
+        Constructor<ExceptionEligibilityFixture> ctor = ExceptionEligibilityFixture.class.getConstructor();
+        VariableReference instance = test.addStatement(new ConstructorStatement(
+                test, new GenericConstructor(ctor, ExceptionEligibilityFixture.class), Collections.emptyList()));
+        VariableReference arg = test.addStatement(new IntPrimitiveStatement(test, -1));
+        Method evaluate = ExceptionEligibilityFixture.class.getMethod("evaluate", int.class);
+        test.addStatement(new MethodStatement(
+                test, new GenericMethod(evaluate, ExceptionEligibilityFixture.class), instance,
+                Collections.singletonList(arg)));
+        Method afterCall = ExceptionEligibilityFixture.class.getMethod("afterCall");
+        test.addStatement(new MethodStatement(
+                test, new GenericMethod(afterCall, ExceptionEligibilityFixture.class), instance,
+                Collections.emptyList()));
+        return test;
+    }
+
+    @Test
+    void isAssertionEligibleAllowsThrowingTestsOnlyInIntendedExceptionModeAndExcludesInternalErrors() throws Exception {
+        LlmPostProcessor proc = processor(createService(new MockChatLanguageModel(), 1));
+        DefaultTestCase test = exceptionFixtureTest();
+
+        TestChromosome sutThrowing = new TestChromosome();
+        sutThrowing.setTestCase(test);
+        ExecutionResult sutThrowResult = new ExecutionResult(test);
+        sutThrowResult.reportNewThrownException(2, new IllegalArgumentException("bad input"));
+        sutThrowing.setLastExecutionResult(sutThrowResult);
+
+        Properties.ORACLE_MODE = Properties.OracleMode.REGRESSION;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        assertFalse(proc.isAssertionEligible(sutThrowing, PostProcessingOptions.fromProperties()));
+
+        Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+        Properties.EXCEPTION_ORACLE_ENABLED = false;
+        assertFalse(proc.isAssertionEligible(sutThrowing, PostProcessingOptions.fromProperties()));
+
+        Properties.EXCEPTION_ORACLE_ENABLED = true;
+        PostProcessingOptions exceptionOptions = PostProcessingOptions.fromProperties();
+        assertTrue(proc.isAssertionEligible(sutThrowing, exceptionOptions));
+
+        TestChromosome mockedJdkThrowing = new TestChromosome();
+        mockedJdkThrowing.setTestCase(test);
+        ExecutionResult mockedThrowResult = new ExecutionResult(test);
+        mockedThrowResult.reportNewThrownException(2, new MockIllegalArgumentException("bad mocked input"));
+        mockedJdkThrowing.setLastExecutionResult(mockedThrowResult);
+        assertTrue(proc.isAssertionEligible(mockedJdkThrowing, exceptionOptions));
+
+        TestChromosome timeout = new TestChromosome();
+        timeout.setTestCase(test);
+        ExecutionResult timeoutResult = new ExecutionResult(test);
+        timeoutResult.reportNewThrownException(test.size(), new TestCaseExecutor.TimeoutExceeded());
+        timeout.setLastExecutionResult(timeoutResult);
+        assertFalse(proc.isAssertionEligible(timeout, exceptionOptions));
+
+        TestChromosome cutException = new TestChromosome();
+        cutException.setTestCase(test);
+        ExecutionResult cutResult = new ExecutionResult(test);
+        cutResult.reportNewThrownException(2, new CodeUnderTestException(new RuntimeException("harness")));
+        cutException.setLastExecutionResult(cutResult);
+        assertFalse(proc.isAssertionEligible(cutException, exceptionOptions));
+
+        TestChromosome resourceLimit = new TestChromosome();
+        resourceLimit.setTestCase(test);
+        ExecutionResult limitResult = new ExecutionResult(test);
+        limitResult.reportNewThrownException(2, new TooManyResourcesException("loop cap"));
+        resourceLimit.setLastExecutionResult(limitResult);
+        assertFalse(proc.isAssertionEligible(resourceLimit, exceptionOptions));
+
+        TestChromosome oom = new TestChromosome();
+        oom.setTestCase(test);
+        ExecutionResult oomResult = new ExecutionResult(test);
+        oomResult.reportNewThrownException(2, new OutOfMemoryError("heap"));
+        oom.setLastExecutionResult(oomResult);
+        assertFalse(proc.isAssertionEligible(oom, exceptionOptions));
+
+        TestChromosome evosuiteError = new TestChromosome();
+        evosuiteError.setTestCase(test);
+        ExecutionResult evosuiteResult = new ExecutionResult(test);
+        evosuiteResult.reportNewThrownException(2, new EvosuiteError("internal"));
+        evosuiteError.setLastExecutionResult(evosuiteResult);
+        assertFalse(proc.isAssertionEligible(evosuiteError, exceptionOptions));
+    }
+
+    @Test
+    void runUnifiedPostProcessing_intendedExceptionModeHandlesMissingWrongAndExtraExceptionFlows(
+            @TempDir Path traceDir) throws Exception {
+        String originalClassPrefix = Properties.CLASS_PREFIX;
+        try {
+            Properties.LLM_POSTPROCESSING_ENABLED = true;
+            Properties.LLM_PROVIDER = Properties.LlmProvider.OPENAI;
+            Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+            Properties.EXCEPTION_ORACLE_ENABLED = true;
+            Properties.INCLUDE_RUNTIME_EVIDENCE = false;
+            Properties.TARGET_CLASS = ExceptionEligibilityFixture.class.getName();
+            Properties.CLASS_PREFIX = ExceptionEligibilityFixture.class.getPackage().getName();
+            Properties.LLM_POSTPROCESSING_ASSERTION_REPAIR_ATTEMPTS = 1;
+
+            DefaultTestCase missingExTest = exceptionFixtureTest();
+            TestChromosome missingExChromosome = new TestChromosome();
+            missingExChromosome.setTestCase(missingExTest);
+            ExecutionResult missingExExec = new ExecutionResult(missingExTest);
+            missingExExec.setFinalScope(new Scope());
+            missingExChromosome.setLastExecutionResult(missingExExec);
+
+            DefaultTestCase wrongExTest = exceptionFixtureTest();
+            TestChromosome wrongExChromosome = new TestChromosome();
+            wrongExChromosome.setTestCase(wrongExTest);
+            ExecutionResult wrongExExec = new ExecutionResult(wrongExTest);
+            wrongExExec.reportNewThrownException(2, new NullPointerException("wrong mutant throw"));
+            wrongExChromosome.setLastExecutionResult(wrongExExec);
+
+            DefaultTestCase extraExTest = exceptionFixtureTest();
+            TestChromosome extraExChromosome = new TestChromosome();
+            extraExChromosome.setTestCase(extraExTest);
+            ExecutionResult extraExExec = new ExecutionResult(extraExTest);
+            extraExExec.reportNewThrownException(2, new IllegalArgumentException("extra mutant throw"));
+            extraExChromosome.setLastExecutionResult(extraExExec);
+
+            TestSuiteChromosome suite = new TestSuiteChromosome();
+            suite.addTest(missingExChromosome);
+            suite.addTest(wrongExChromosome);
+            suite.addTest(extraExChromosome);
+
+            QueueCapturingModel model = new QueueCapturingModel();
+            model.enqueue("{\"schemaVersion\":2,\"expectedOutcome\":\"THROWS\",\"assertions\":[{"
+                    + "\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s2\","
+                    + "\"exceptionType\":\"java.lang.IllegalArgumentException\",\"intent\":\"INTENDED\"}]}");
+            model.enqueue("{\"schemaVersion\":2,\"expectedOutcome\":\"THROWS\",\"assertions\":[{"
+                    + "\"assertionId\":\"a0\",\"kind\":\"EXPECT_EXCEPTION\",\"statementId\":\"s2\","
+                    + "\"exceptionType\":\"java.lang.IllegalArgumentException\",\"intent\":\"INTENDED\"}]}");
+            model.enqueue("{\"schemaVersion\":2,\"expectedOutcome\":\"NORMAL\",\"assertions\":[{"
+                    + "\"assertionId\":\"a0\",\"kind\":\"EQUALS\",\"expected\":\"\\\"-1\\\"\",\"actual\":\"v2\","
+                    + "\"intent\":\"INTENDED\"}]}");
+
+            LlmConfiguration configuration = new LlmConfiguration(
+                    Properties.LlmProvider.NONE, "mock", "", "", 0.0,
+                    1024, 6, 0, 1, true, traceDir, "test-intended-exception-flows");
+            LlmService service = new LlmService(
+                    model, LlmBudgetCoordinator.of(6), configuration,
+                    new LlmStatistics(), new LlmTraceRecorder(configuration));
+
+            final int[] execCount = {0};
+            LlmPostProcessor.StabilityExecutionRunner runner = target -> {
+                int testBucket = execCount[0]++ / 2;
+                ExecutionResult res = new ExecutionResult(target);
+                res.setFinalScope(new Scope());
+                if (testBucket == 1) {
+                    res.reportNewThrownException(2, new NullPointerException("wrong mutant throw"));
+                } else if (testBucket == 2) {
+                    res.reportNewThrownException(2, new IllegalArgumentException("extra mutant throw"));
+                }
+                return res;
+            };
+
+            LlmPostProcessor proc = new LlmPostProcessor(
+                    service,
+                    new RecordingFallbackRunner(0),
+                    new NoOpCandidateRunner(),
+                    runner,
+                    PostProcessingAssertionValidator.defaultEvaluationRunner(),
+                    null,
+                    null);
+
+            LlmPostProcessingPhaseContext phaseContext = proc.createPhaseContext();
+            int applied = proc.runUnifiedPostProcessing(suite, MinimizationResult.disabled(suite), phaseContext);
+
+            assertEquals(3, applied);
+            assertEquals(3, model.messages.size());
+            assertEquals(3, missingExTest.size());
+            assertEquals(1, missingExTest.getAssertions().size());
+            assertTrue(missingExTest.getAssertions().get(0) instanceof ExpectedExceptionAssertion);
+            assertEquals(3, wrongExTest.size());
+            assertEquals(1, wrongExTest.getAssertions().size());
+            assertTrue(wrongExTest.getAssertions().get(0) instanceof ExpectedExceptionAssertion);
+            assertEquals(4, extraExTest.size());
+            assertEquals(1, extraExTest.getAssertions().size());
+            assertTrue(extraExTest.getAssertions().get(0) instanceof TemplateCodeAssertion);
+
+            proc.publishFinalAssertionReconciliation(phaseContext, suite, applied);
+            String trace = new String(
+                    Files.readAllBytes(traceDir.resolve("llm-trace.jsonl")), StandardCharsets.UTF_8);
+            assertTrue(trace.contains("\"lifecycle_state\":\"shipped\""));
+            assertTrue(trace.contains("\"cut_execution_outcome\":\"FAIL\""));
+            assertFalse(trace.contains("\"cut_execution_outcome\":\"PASS\""));
+        } finally {
+            Properties.CLASS_PREFIX = originalClassPrefix;
+        }
     }
 
     private static ExecutionResult throwingResult(DefaultTestCase test) {
