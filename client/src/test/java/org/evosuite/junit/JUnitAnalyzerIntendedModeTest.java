@@ -4,15 +4,22 @@ import com.examples.with.different.packagename.test.DowncastExample;
 import org.evosuite.Properties;
 import org.evosuite.TimeController;
 import org.evosuite.assertion.NullAssertion;
+import org.evosuite.classpath.ClassPathHandler;
 import org.evosuite.symbolic.TestCaseBuilder;
 import org.evosuite.testcase.TestCase;
 import org.evosuite.testcase.variable.VariableReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -21,7 +28,9 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JUnitAnalyzerIntendedModeTest {
@@ -456,6 +465,98 @@ class JUnitAnalyzerIntendedModeTest {
                 Collections.singleton("test#0:EXCEPTION_FAILURE(java.lang.IllegalArgumentException: bad Obj@<hash>)"),
                 deterministic.getForwardFailures());
         assertEquals(deterministic.getForwardFailures(), deterministic.getReverseFailures());
+    }
+
+    @Test
+    void exceptionOracleModeUsesRunnerClassLoaderForCustomFatalErrorSubclassesNotOnAnalyzerClasspath(
+            @TempDir Path dynamicCpDir) throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler);
+        Path pkgDir = dynamicCpDir.resolve("com/dynamic/sut");
+        Files.createDirectories(pkgDir);
+        Path linkageSource = pkgDir.resolve("DynamicSutLinkageError.java");
+        Path vmSource = pkgDir.resolve("DynamicSutVmError.java");
+        Path threadDeathSource = pkgDir.resolve("DynamicSutThreadDeath.java");
+        Path runtimeSource = pkgDir.resolve("DynamicSutRuntimeException.java");
+        Files.write(linkageSource,
+                "package com.dynamic.sut; public class DynamicSutLinkageError extends LinkageError {}"
+                        .getBytes(StandardCharsets.UTF_8));
+        Files.write(vmSource,
+                "package com.dynamic.sut; public class DynamicSutVmError extends VirtualMachineError {}"
+                        .getBytes(StandardCharsets.UTF_8));
+        Files.write(threadDeathSource,
+                "package com.dynamic.sut; public class DynamicSutThreadDeath extends ThreadDeath {}"
+                        .getBytes(StandardCharsets.UTF_8));
+        Files.write(runtimeSource,
+                "package com.dynamic.sut; public class DynamicSutRuntimeException extends RuntimeException {}"
+                        .getBytes(StandardCharsets.UTF_8));
+        int compileExit = compiler.run(null, null, null,
+                "-d", dynamicCpDir.toString(),
+                linkageSource.toString(),
+                vmSource.toString(),
+                threadDeathSource.toString(),
+                runtimeSource.toString());
+        assertEquals(0, compileExit);
+
+        assertThrows(ClassNotFoundException.class, () -> Class.forName(
+                "com.dynamic.sut.DynamicSutLinkageError", false, JUnitAnalyzer.class.getClassLoader()));
+        assertThrows(ClassNotFoundException.class, () -> Class.forName(
+                "com.dynamic.sut.DynamicSutVmError", false, JUnitAnalyzer.class.getClassLoader()));
+        assertThrows(ClassNotFoundException.class, () -> Class.forName(
+                "com.dynamic.sut.DynamicSutThreadDeath", false, JUnitAnalyzer.class.getClassLoader()));
+        assertThrows(ClassNotFoundException.class, () -> Class.forName(
+                "com.dynamic.sut.DynamicSutRuntimeException", false, JUnitAnalyzer.class.getClassLoader()));
+
+        String previousCp = Properties.CP;
+        String[] previousElements = ClassPathHandler.getInstance().getClassPathElementsForTargetProject();
+        ClassPathHandler.getInstance().addElementToTargetProjectClassPath(dynamicCpDir.toString());
+        try {
+            Properties.ORACLE_MODE = Properties.OracleMode.INTENDED;
+            Properties.EXCEPTION_ORACLE_ENABLED = true;
+
+            TestCase linkageCrash = compilingTestCaseWithAssertion();
+            TestCase vmCrash = compilingTestCaseWithAssertion();
+            TestCase threadDeathCrash = compilingTestCaseWithAssertion();
+            TestCase normalSutFailure = compilingTestCaseWithAssertion();
+            Map<TestCase, JUnitAnalyzer.IntendedTestOutcome> baselines = new IdentityHashMap<>();
+
+            List<TestCase> tests = new ArrayList<>();
+            tests.add(linkageCrash);
+            tests.add(vmCrash);
+            tests.add(threadDeathCrash);
+            tests.add(normalSutFailure);
+
+            JUnitResult result = failureResult(4,
+                    new JUnitFailure("custom linkage", "com.dynamic.sut.DynamicSutLinkageError",
+                            "test0", false, "trace"),
+                    new JUnitFailure("custom vm", "com.dynamic.sut.DynamicSutVmError",
+                            "test1", false, "trace"),
+                    new JUnitFailure("custom thread death", "com.dynamic.sut.DynamicSutThreadDeath",
+                            "test2", false, "trace"),
+                    new JUnitFailure("custom sut ex", "com.dynamic.sut.DynamicSutRuntimeException",
+                            "test3", false, "trace"));
+
+            int unstable = runIntendedWith(tests, baselines, result);
+
+            assertEquals(3, unstable);
+            assertEquals(1, tests.size());
+            assertSame(normalSutFailure, tests.get(0));
+            assertFalse(normalSutFailure.isUnstable());
+        } finally {
+            Properties.CP = previousCp;
+            ClassPathHandler.resetSingleton();
+            List<String> nonEmptyPrevious = new ArrayList<>();
+            if (previousElements != null) {
+                for (String element : previousElements) {
+                    if (element != null && !element.trim().isEmpty()) {
+                        nonEmptyPrevious.add(element);
+                    }
+                }
+            }
+            if (!nonEmptyPrevious.isEmpty()) {
+                ClassPathHandler.getInstance().changeTargetClassPath(nonEmptyPrevious.toArray(new String[0]));
+            }
+        }
     }
 
     private static TestCase compilingTestCaseWithoutAssertion() throws Exception {
